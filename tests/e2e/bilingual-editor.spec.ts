@@ -1,0 +1,619 @@
+import { expect, test } from "@playwright/test";
+import { buildDocxBytes } from "../../src/lib/docxBuilder";
+
+test.describe("TranSide 英中双向对照翻译编辑器 E2E 验证", () => {
+  test("1. 未配置密钥时正常打开双语示例与配置提示，桌面等宽双栏、手机上下排列，上传旧版 .doc 提示另存为 .docx", async ({
+    page,
+  }) => {
+    await page.goto("/");
+
+    // Clearly marked sample document + missing API key banner
+    await expect(page.getByTestId("sample-doc-badge")).toHaveText("双语示例文档");
+    await expect(page.getByTestId("api-config-banner")).toContainText(
+      "GEMINI_API_KEY"
+    );
+
+    // Desktop equal-width columns check
+    const enBox = await page
+      .getByTestId("cell-sample-b2-s1-en")
+      .boundingBox();
+    const zhBox = await page
+      .getByTestId("cell-sample-b2-s1-zh")
+      .boundingBox();
+    expect(enBox).not.toBeNull();
+    expect(zhBox).not.toBeNull();
+    expect(Math.abs(enBox!.width - zhBox!.width)).toBeLessThanOrEqual(3);
+    // Same row top alignment on desktop
+    expect(Math.abs(enBox!.y - zhBox!.y)).toBeLessThanOrEqual(2);
+    // Equal stretched row height
+    expect(Math.abs(enBox!.height - zhBox!.height)).toBeLessThanOrEqual(2);
+
+    // Mobile responsive layout: English & Chinese of same sentence stack top-to-bottom
+    await page.setViewportSize({ width: 390, height: 844 });
+    const mobileEnBox = await page
+      .getByTestId("cell-sample-b2-s1-en")
+      .boundingBox();
+    const mobileZhBox = await page
+      .getByTestId("cell-sample-b2-s1-zh")
+      .boundingBox();
+    expect(mobileEnBox!.y).toBeLessThan(mobileZhBox!.y);
+    await page.setViewportSize({ width: 1280, height: 860 });
+
+    // Uploading legacy .doc prompts user to save as .docx
+    await page.getByTestId("file-upload-input").setInputFiles({
+      name: "legacy-manuscript.doc",
+      mimeType: "application/msword",
+      buffer: Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]),
+    });
+    await expect(page.getByTestId("import-error-banner")).toContainText(
+      "另存为 .docx"
+    );
+
+    // Triggering real server translation without GEMINI_API_KEY surfaces clear config hint & retry button
+    const firstEnInput = page.getByTestId("input-sample-b4-s1-en");
+    await firstEnInput.fill("Every detail counts.");
+    await expect(page.getByTestId("retry-btn-sample-b4-s1")).toBeVisible({
+      timeout: 5000,
+    });
+    await expect(page.getByTestId("pair-status-sample-b4-s1")).toContainText(
+      "GEMINI_API_KEY"
+    );
+  });
+
+  test("2. 上传多段文字 .docx 与粘贴多段英文，两种入口均得到逐句对齐的双栏内容（含 Dr./e.g./3.14 分句与分批翻译进度）", async ({
+    page,
+  }) => {
+    await page.route("**/api/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ configured: true, model: "gemini-2.5-flash" }),
+      });
+    });
+
+    await page.route("**/api/translate", async (route) => {
+      const req = route.request().postDataJSON() as { text: string };
+      // Slight stagger so progressive batch translation visibly renders sentence by sentence
+      await new Promise((r) => setTimeout(r, 90));
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          translation: `【译】${req.text}`,
+        }),
+      });
+    });
+
+    await page.goto("/");
+
+    // Entry A: Upload multi-paragraph .docx with headings and abbreviations
+    const docxBytes = await buildDocxBytes([
+      { type: "heading-1", text: "1. Sensor Calibration Protocol" },
+      {
+        type: "paragraph",
+        text: "Dr. Lin calibrated the probe at 3.14 volts, e.g. under vacuum conditions. Measurements stayed repeatable.",
+      },
+      {
+        type: "paragraph",
+        text: "Second paragraph begins here. All channels converged.",
+      },
+    ]);
+
+    await page.getByTestId("file-upload-input").setInputFiles({
+      name: "calibration.docx",
+      mimeType:
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      buffer: Buffer.from(docxBytes),
+    });
+
+    // Heading + 2 paragraphs => 3 blocks, 1 + 2 + 2 = 5 aligned sentence pairs
+    const docxRows = page.locator(".sentence-pair-row");
+    await expect(docxRows).toHaveCount(5);
+
+    // Verify heading block type preserved
+    const blocks = page.locator(".paragraph-block");
+    await expect(blocks).toHaveCount(3);
+    await expect(blocks.nth(0)).toHaveAttribute("data-block-type", "heading-1");
+
+    // Wait for progressive batch translations to complete on all 5 sentences
+    await expect(docxRows.nth(1).locator("textarea").nth(0)).toHaveValue(
+      "Dr. Lin calibrated the probe at 3.14 volts, e.g. under vacuum conditions."
+    );
+    await expect(docxRows.nth(1).locator("textarea").nth(1)).toHaveValue(
+      "【译】Dr. Lin calibrated the probe at 3.14 volts, e.g. under vacuum conditions."
+    );
+    await expect(docxRows.nth(4).locator("textarea").nth(1)).toHaveValue(
+      "【译】All channels converged."
+    );
+
+    // Entry B: Paste multi-paragraph English text
+    await page.getByTestId("paste-english-btn").click();
+    await page
+      .getByTestId("paste-english-input")
+      .fill(
+        "Field Summary\nDr. Smith checked 3.14 samples, e.g. basalt cores. Quality passed.\n\nArchive complete."
+      );
+    await page.getByTestId("start-paste-translate-btn").click();
+
+    await expect(page.locator(".paragraph-block")).toHaveCount(3);
+    await expect(page.locator(".sentence-pair-row")).toHaveCount(4);
+    await expect(
+      page.locator(".sentence-pair-row").nth(1).locator("textarea").nth(1)
+    ).toHaveValue(
+      "【译】Dr. Smith checked 3.14 samples, e.g. basalt cores."
+    );
+    await expect(
+      page.locator(".sentence-pair-row").nth(3).locator("textarea").nth(1)
+    ).toHaveValue("【译】Archive complete.");
+  });
+
+  test("3. 同一段里放两句完全相同的英文：移入第二句时只有第二对英中句子高亮，从右侧移入与点击编辑也严格按 ID 对应", async ({
+    page,
+  }) => {
+    await page.route("**/api/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ configured: true, model: "gemini-2.5-flash" }),
+      });
+    });
+    await page.route("**/api/translate", async (route) => {
+      const req = route.request().postDataJSON() as { text: string };
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ translation: `译：${req.text}` }),
+      });
+    });
+
+    await page.goto("/");
+
+    // Paste a single paragraph containing two 100% identical English sentences
+    await page.getByTestId("paste-english-btn").click();
+    await page
+      .getByTestId("paste-english-input")
+      .fill(
+        "Precision matters most. Context bridges every gap. Precision matters most."
+      );
+    await page.getByTestId("start-paste-translate-btn").click();
+
+    const rows = page.locator(".sentence-pair-row");
+    await expect(rows).toHaveCount(3);
+
+    const firstIdenticalRow = rows.nth(0);
+    const middleRow = rows.nth(1);
+    const secondIdenticalRow = rows.nth(2);
+
+    await expect(firstIdenticalRow.locator("textarea").nth(0)).toHaveValue(
+      "Precision matters most."
+    );
+    await expect(secondIdenticalRow.locator("textarea").nth(0)).toHaveValue(
+      "Precision matters most."
+    );
+
+    // Distinct pair IDs assigned
+    const id1 = await firstIdenticalRow.getAttribute("data-pair-id");
+    const id3 = await secondIdenticalRow.getAttribute("data-pair-id");
+    expect(id1).not.toEqual(id3);
+
+    // Hover English side of the SECOND identical sentence -> ONLY secondIdenticalRow highlights!
+    await secondIdenticalRow.locator(".sentence-cell-en").hover();
+    await expect(secondIdenticalRow).toHaveAttribute("data-hovered", "true");
+    await expect(firstIdenticalRow).toHaveAttribute("data-hovered", "false");
+    await expect(middleRow).toHaveAttribute("data-hovered", "false");
+
+    // Hover Chinese side of the SECOND identical sentence -> ONLY secondIdenticalRow highlights!
+    await secondIdenticalRow.locator(".sentence-cell-zh").hover();
+    await expect(secondIdenticalRow).toHaveAttribute("data-hovered", "true");
+    await expect(firstIdenticalRow).toHaveAttribute("data-hovered", "false");
+
+    // Click into SECOND identical sentence -> continuous active highlight during editing only on secondIdenticalRow
+    await secondIdenticalRow.locator("textarea").nth(0).click();
+    await expect(secondIdenticalRow).toHaveAttribute("data-active", "true");
+    await expect(firstIdenticalRow).toHaveAttribute("data-active", "false");
+  });
+
+  test("4. 改一句英文，再改另一句中文，两次都只更新各自的对应句且不触发反向死循环", async ({
+    page,
+  }) => {
+    let translateCalls: Array<{
+      text: string;
+      sourceLang: string;
+      targetLang: string;
+    }> = [];
+
+    await page.route("**/api/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ configured: true, model: "gemini-2.5-flash" }),
+      });
+    });
+
+    await page.route("**/api/translate", async (route) => {
+      const body = route.request().postDataJSON() as {
+        text: string;
+        sourceLang: string;
+        targetLang: string;
+      };
+      translateCalls.push(body);
+      const out =
+        body.targetLang === "zh"
+          ? `【新中译】${body.text}`
+          : `[New EN] ${body.text}`;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ translation: out }),
+      });
+    });
+
+    await page.goto("/");
+
+    const untouchedEnBefore = await page
+      .getByTestId("input-sample-b2-s2-en")
+      .inputValue();
+    const untouchedZhBefore = await page
+      .getByTestId("input-sample-b2-s2-zh")
+      .inputValue();
+
+    // 1) Edit English on sample-b4-s1
+    const pair1En = page.getByTestId("input-sample-b4-s1-en");
+    const pair1Zh = page.getByTestId("input-sample-b4-s1-zh");
+    await pair1En.click();
+    await pair1En.fill("Every microsecond matters in telemetry.");
+
+    await expect(pair1Zh).toHaveValue(
+      "【新中译】Every microsecond matters in telemetry."
+    );
+    await expect(pair1En).toHaveValue(
+      "Every microsecond matters in telemetry."
+    );
+
+    // 2) Edit Chinese on sample-b4-s3
+    const pair3En = page.getByTestId("input-sample-b4-s3-en");
+    const pair3Zh = page.getByTestId("input-sample-b4-s3-zh");
+    await pair3Zh.click();
+    await pair3Zh.fill("所有核心参数均已核实。");
+
+    await expect(pair3En).toHaveValue("[New EN] 所有核心参数均已核实。");
+    await expect(pair3Zh).toHaveValue("所有核心参数均已核实。");
+
+    // Verify untouched row stayed 100% unchanged and exactly 2 requests were sent (no programmatic bounce!)
+    await expect(page.getByTestId("input-sample-b2-s2-en")).toHaveValue(
+      untouchedEnBefore
+    );
+    await expect(page.getByTestId("input-sample-b2-s2-zh")).toHaveValue(
+      untouchedZhBefore
+    );
+    await page.waitForTimeout(900);
+    expect(translateCalls).toHaveLength(2);
+  });
+
+  test("5. 模拟网络慢与请求乱序、中文输入法选字期间不提前请求、翻译未返回时手改另一侧触发冲突保留双边选项", async ({
+    page,
+  }) => {
+    await page.route("**/api/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ configured: true, model: "gemini-2.5-flash" }),
+      });
+    });
+
+    // Controlled deferred responses queue
+    const pendingRequests: Array<{
+      text: string;
+      targetLang: string;
+      resolve: (translation: string) => void;
+    }> = [];
+
+    await page.route("**/api/translate", async (route) => {
+      const body = route.request().postDataJSON() as {
+        text: string;
+        targetLang: string;
+      };
+      const translation = await new Promise<string>((resolve) => {
+        pendingRequests.push({
+          text: body.text,
+          targetLang: body.targetLang,
+          resolve,
+        });
+      });
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ translation }),
+      });
+    });
+
+    await page.goto("/");
+
+    // --- Part A: Chinese IME composition must NOT trigger translation until compositionend + 700ms ---
+    const imeZhInput = page.getByTestId("input-sample-b4-s1-zh");
+    await imeZhInput.focus();
+    await imeZhInput.dispatchEvent("compositionstart");
+    await imeZhInput.evaluate((el: HTMLTextAreaElement) => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        "value"
+      )!.set!;
+      setter.call(el, "每一个细节都至关重要 nihao");
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    // Wait 950ms (> 700ms debounce) during IME candidate selection -> MUST still have 0 requests!
+    await page.waitForTimeout(950);
+    expect(pendingRequests).toHaveLength(0);
+
+    // Commit candidate onto screen via compositionend
+    await imeZhInput.evaluate((el: HTMLTextAreaElement) => {
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        "value"
+      )!.set!;
+      setter.call(el, "每一个细节都极其关键。");
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "极其关键。" }));
+    });
+
+    // Immediately after compositionend (200ms), still debouncing -> 0 requests
+    await page.waitForTimeout(200);
+    expect(pendingRequests).toHaveLength(0);
+
+    // After 700ms post-compositionend, request fires!
+    await expect
+      .poll(() => pendingRequests.length, { timeout: 3000 })
+      .toBe(1);
+    pendingRequests.shift()!.resolve("Every detail is critically important.");
+    await expect(page.getByTestId("input-sample-b4-s1-en")).toHaveValue(
+      "Every detail is critically important."
+    );
+
+    // --- Part B: 3 consecutive edits where 3rd finishes first and 1st finishes last ---
+    const raceEn = page.getByTestId("input-sample-b4-s2-en");
+    const raceZh = page.getByTestId("input-sample-b4-s2-zh");
+    const oldZhBeforeTranslating = await raceZh.inputValue();
+
+    await raceEn.fill("First draft sentence.");
+    await expect
+      .poll(() => pendingRequests.length, { timeout: 3000 })
+      .toBe(1);
+    // While translating, old Chinese text remains visible and "翻译中" is shown
+    await expect(raceZh).toHaveValue(oldZhBeforeTranslating);
+    await expect(page.getByTestId("pair-status-sample-b4-s2")).toContainText(
+      "翻译中"
+    );
+
+    await raceEn.fill("Second draft sentence.");
+    await expect
+      .poll(() => pendingRequests.length, { timeout: 3000 })
+      .toBe(2);
+
+    await raceEn.fill("Third final sentence.");
+    await expect
+      .poll(() => pendingRequests.length, { timeout: 3000 })
+      .toBe(3);
+
+    const [req1, req2, req3] = pendingRequests.splice(0, 3);
+    // Out-of-order completion: req3 returns first, req1 returns LAST!
+    req3.resolve("第三次最新修改对应的译文。");
+    await expect(raceZh).toHaveValue("第三次最新修改对应的译文。");
+
+    req2.resolve("第二次过时译文（不应显示）。");
+    req1.resolve("第一次最后才返回的旧译文（绝不能覆盖）。");
+    await page.waitForTimeout(200);
+    await expect(raceZh).toHaveValue("第三次最新修改对应的译文。");
+
+    // --- Part C: Before translation returns, user manually edits the OTHER side -> conflict protection ---
+    const conflictEn = page.getByTestId("input-sample-b4-s3-en");
+    const conflictZh = page.getByTestId("input-sample-b4-s3-zh");
+
+    await conflictEn.fill("Updated English before slow response.");
+    await expect
+      .poll(() => pendingRequests.length, { timeout: 3000 })
+      .toBe(1);
+    const slowEnToZh = pendingRequests.shift()!;
+
+    // User manually types on Chinese side BEFORE slowEnToZh returns!
+    await conflictZh.fill("用户手写修改的中文句子。");
+
+    // Both conflict buttons must appear
+    const resolveEnBtn = page.getByTestId("resolve-en-sample-b4-s3");
+    const resolveZhBtn = page.getByTestId("resolve-zh-sample-b4-s3");
+    await expect(resolveEnBtn).toBeVisible();
+    await expect(resolveZhBtn).toBeVisible();
+
+    // Slow response now arrives — must NOT overwrite handwritten Chinese!
+    slowEnToZh.resolve("迟到的旧机器译文");
+    await page.waitForTimeout(150);
+    await expect(conflictZh).toHaveValue("用户手写修改的中文句子。");
+    await expect(conflictEn).toHaveValue(
+      "Updated English before slow response."
+    );
+
+    // User chooses "以中文为准重译"
+    await resolveZhBtn.click();
+    await expect
+      .poll(() => pendingRequests.length, { timeout: 3000 })
+      .toBe(1);
+    pendingRequests.shift()!.resolve("Chinese sentence manually edited by user.");
+
+    await expect(conflictEn).toHaveValue(
+      "Chinese sentence manually edited by user."
+    );
+    await expect(conflictZh).toHaveValue("用户手写修改的中文句子。");
+    await expect(resolveZhBtn).toHaveCount(0);
+  });
+
+  test("6. 取消改写时内容保持原样；接受改写或纠错后仅更新对应句；已手改的句子不套用旧纠错建议", async ({
+    page,
+  }) => {
+    await page.route("**/api/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ configured: true, model: "gemini-2.5-flash" }),
+      });
+    });
+
+    await page.route("**/api/translate", async (route) => {
+      const body = route.request().postDataJSON() as {
+        text: string;
+        targetLang: string;
+      };
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          translation:
+            body.targetLang === "zh"
+              ? `【同步译文】${body.text}`
+              : `[Synced EN] ${body.text}`,
+        }),
+      });
+    });
+
+    await page.route("**/api/rewrite", async (route) => {
+      const body = route.request().postDataJSON() as {
+        style: string;
+      };
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          rewritten:
+            body.style === "concise"
+              ? "Every detail counts."
+              : "Every technical detail holds decisive significance.",
+        }),
+      });
+    });
+
+    await page.route("**/api/check-typos", async (route) => {
+      const body = route.request().postDataJSON() as {
+        items: Array<{ pairId: string; en: string; zh: string }>;
+      };
+      const target1 = body.items.find((i) => i.pairId === "sample-b4-s2")!;
+      const target2 = body.items.find((i) => i.pairId === "sample-b4-s3")!;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          issues: [
+            {
+              id: "issue-b4-s2",
+              pairId: "sample-b4-s2",
+              lang: "en",
+              sourceSnapshot: target1.en,
+              original: "wording",
+              suggestion: "phrasing",
+              reason: "用词精准度建议替换",
+              startOffset: target1.en.indexOf("wording"),
+              endOffset: target1.en.indexOf("wording") + "wording".length,
+              status: "open",
+            },
+            {
+              id: "issue-b4-s3",
+              pairId: "sample-b4-s3",
+              lang: "zh",
+              sourceSnapshot: target2.zh,
+              original: "每一处",
+              suggestion: "每一个",
+              reason: "量词搭配建议",
+              startOffset: target2.zh.indexOf("每一处"),
+              endOffset: target2.zh.indexOf("每一处") + "每一处".length,
+              status: "open",
+            },
+          ],
+        }),
+      });
+    });
+
+    await page.goto("/");
+
+    const b2s1EnBefore = await page
+      .getByTestId("input-sample-b2-s1-en")
+      .inputValue();
+    const b4s1En = page.getByTestId("input-sample-b4-s1-en");
+    const b4s1Zh = page.getByTestId("input-sample-b4-s1-zh");
+    const origB4s1En = await b4s1En.inputValue();
+    const origB4s1Zh = await b4s1Zh.inputValue();
+
+    // 1) Select b4-s1 English, open Rewrite -> "更简洁", then CANCEL -> must stay untouched!
+    await b4s1En.click();
+    await page.getByTestId("rewrite-menu-btn").click();
+    await page.getByTestId("rewrite-style-concise").click();
+
+    await expect(page.getByTestId("rewrite-original-text")).toHaveText(
+      origB4s1En
+    );
+    await expect(page.getByTestId("rewrite-suggested-text")).toHaveText(
+      "Every detail counts."
+    );
+    await page.getByTestId("cancel-rewrite-btn").click();
+
+    await expect(b4s1En).toHaveValue(origB4s1En);
+    await expect(b4s1Zh).toHaveValue(origB4s1Zh);
+
+    // 2) Open Rewrite -> "更正式", then ADOPT -> replaces b4-s1 English & updates b4-s1 Chinese only!
+    await b4s1En.click();
+    await page.getByTestId("rewrite-menu-btn").click();
+    await page.getByTestId("rewrite-style-formal").click();
+    await expect(page.getByTestId("rewrite-suggested-text")).toHaveText(
+      "Every technical detail holds decisive significance."
+    );
+    await page.getByTestId("adopt-rewrite-btn").click();
+
+    await expect(b4s1En).toHaveValue(
+      "Every technical detail holds decisive significance."
+    );
+    await expect(b4s1Zh).toHaveValue(
+      "【同步译文】Every technical detail holds decisive significance."
+    );
+    await expect(page.getByTestId("input-sample-b2-s1-en")).toHaveValue(
+      b2s1EnBefore
+    );
+
+    // 3) Run Typo Check ("检查错字")
+    await page.getByTestId("check-typos-btn").click();
+    const mark1 = page.getByTestId("typo-mark-issue-b4-s2");
+    const mark2 = page.getByTestId("typo-mark-issue-b4-s3");
+    await expect(mark1).toBeVisible();
+    await expect(mark2).toBeVisible();
+
+    // Click mark1 -> view original, suggestion, reason -> click "替换" -> updates sentence & sync-translates opposite side!
+    await mark1.click();
+    await expect(page.getByTestId("typo-popover-issue-b4-s2")).toContainText(
+      "wording"
+    );
+    await expect(page.getByTestId("typo-popover-issue-b4-s2")).toContainText(
+      "phrasing"
+    );
+    await expect(page.getByTestId("typo-popover-issue-b4-s2")).toContainText(
+      "用词精准度建议替换"
+    );
+    await page.getByTestId("typo-apply-issue-b4-s2").click();
+
+    await expect(page.getByTestId("input-sample-b4-s2-en")).toContainText(
+      ""
+    );
+    expect(
+      await page.getByTestId("input-sample-b4-s2-en").inputValue()
+    ).toContain("phrasing");
+    expect(
+      await page.getByTestId("input-sample-b4-s2-zh").inputValue()
+    ).toContain("【同步译文】");
+
+    // 4) On sample-b4-s3 (which has mark2), click unmarked text to edit sentence manually -> old typo suggestion disappears!
+    await page.getByTestId("proofread-sample-b4-s3-zh").click({
+      position: { x: 180, y: 16 },
+    });
+    const b4s3ZhInput = page.getByTestId("input-sample-b4-s3-zh");
+    await b4s3ZhInput.fill("用户已经自行重写了这句中文。");
+    await b4s3ZhInput.blur();
+
+    // Old typo marker for sample-b4-s3 must no longer exist
+    await expect(page.getByTestId("typo-mark-issue-b4-s3")).toHaveCount(0);
+  });
+});
