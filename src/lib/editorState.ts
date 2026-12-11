@@ -114,6 +114,19 @@ export type EditorAction =
   | {
       type: "MARK_QUEUED_MISSING_KEY";
       errorMessage: string;
+    }
+  | {
+      type: "INSERT_PAIR_AFTER";
+      pairId: string;
+      newPairId: string;
+    }
+  | {
+      type: "MERGE_PAIR_WITH_NEXT";
+      pairId: string;
+    }
+  | {
+      type: "DELETE_PAIR";
+      pairId: string;
     };
 
 export function createInitialEditorState(
@@ -690,6 +703,123 @@ export function editorReducer(
           ...state.document,
           blocks: nextBlocks,
         },
+      };
+    }
+
+    case "INSERT_PAIR_AFTER": {
+      let inserted = false;
+      const nextBlocks = state.document.blocks.map((block) => {
+        const idx = block.pairs.findIndex((p) => p.id === action.pairId);
+        if (idx === -1) return block;
+        inserted = true;
+        const newPair: ExtendedSentencePair = {
+          id: action.newPairId,
+          en: "",
+          zh: "",
+          enRevision: 0,
+          zhRevision: 0,
+          status: "idle",
+        };
+        const nextPairs = [
+          ...block.pairs.slice(0, idx + 1),
+          newPair,
+          ...block.pairs.slice(idx + 1),
+        ];
+        return { ...block, pairs: nextPairs };
+      });
+      if (!inserted) return state;
+      return {
+        ...state,
+        document: { ...state.document, blocks: nextBlocks },
+      };
+    }
+
+    case "MERGE_PAIR_WITH_NEXT": {
+      let mergedSecondId: string | null = null;
+      const nextBlocks = state.document.blocks.map((block) => {
+        const idx = block.pairs.findIndex((p) => p.id === action.pairId);
+        if (idx === -1 || idx + 1 >= block.pairs.length) return block;
+        const first = block.pairs[idx];
+        const second = block.pairs[idx + 1];
+        mergedSecondId = second.id;
+
+        const combinedEn = [first.en.trim(), second.en.trim()]
+          .filter(Boolean)
+          .join(" ");
+        const combinedZh = [first.zh.trim(), second.zh.trim()]
+          .filter(Boolean)
+          .join("");
+
+        const mergedPair: ExtendedSentencePair = {
+          id: first.id,
+          en: combinedEn,
+          zh: combinedZh,
+          enRevision: first.enRevision + 1,
+          zhRevision: first.zhRevision + 1,
+          status: "idle",
+          activeDirection: undefined,
+          activeRequestId: undefined,
+          pendingDirection: undefined,
+          errorMessage: undefined,
+        };
+
+        const nextPairs = [
+          ...block.pairs.slice(0, idx),
+          mergedPair,
+          ...block.pairs.slice(idx + 2),
+        ];
+        return { ...block, pairs: nextPairs };
+      });
+
+      if (!mergedSecondId) return state;
+
+      const nextTypos = state.typoIssues.filter(
+        (i) => i.pairId !== action.pairId && i.pairId !== mergedSecondId
+      );
+      const nextRewrite =
+        state.rewriteProposal &&
+        (state.rewriteProposal.pairId === action.pairId ||
+          state.rewriteProposal.pairId === mergedSecondId)
+          ? null
+          : state.rewriteProposal;
+
+      return {
+        ...state,
+        document: { ...state.document, blocks: nextBlocks },
+        typoIssues: nextTypos,
+        rewriteProposal: nextRewrite,
+      };
+    }
+
+    case "DELETE_PAIR": {
+      let totalPairs = 0;
+      for (const b of state.document.blocks) {
+        totalPairs += b.pairs.length;
+      }
+      if (totalPairs <= 1) return state;
+
+      let removed = false;
+      const nextBlocks = state.document.blocks
+        .map((block) => {
+          if (!block.pairs.some((p) => p.id === action.pairId)) return block;
+          removed = true;
+          return {
+            ...block,
+            pairs: block.pairs.filter((p) => p.id !== action.pairId),
+          };
+        })
+        .filter((block) => block.pairs.length > 0);
+
+      if (!removed) return state;
+
+      return {
+        ...state,
+        document: { ...state.document, blocks: nextBlocks },
+        typoIssues: state.typoIssues.filter((i) => i.pairId !== action.pairId),
+        rewriteProposal:
+          state.rewriteProposal?.pairId === action.pairId
+            ? null
+            : state.rewriteProposal,
       };
     }
 

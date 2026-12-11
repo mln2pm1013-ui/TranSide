@@ -17,6 +17,9 @@ const REWRITE_STYLES: RewriteStyle[] = ["natural", "concise", "formal"];
 export interface SentencePairRowProps {
   pair: ExtendedSentencePair;
   sentenceIndex: number;
+  hasNextInBlock: boolean;
+  canDeletePair: boolean;
+  isSearchHidden?: boolean;
   isHovered: boolean;
   isActive: boolean;
   focusedLang: Language | null;
@@ -58,11 +61,17 @@ export interface SentencePairRowProps {
   onAdoptRewrite: () => void;
   onCancelRewrite: () => void;
   onCopySentence: (text: string, lang: Language) => void;
+  onInsertPairAfter: (pairId: string) => void;
+  onMergeWithNext: (pairId: string) => void;
+  onDeletePair: (pairId: string) => void;
 }
 
 export function SentencePairRow({
   pair,
   sentenceIndex,
+  hasNextInBlock,
+  canDeletePair,
+  isSearchHidden = false,
   isHovered,
   isActive,
   focusedLang,
@@ -88,6 +97,9 @@ export function SentencePairRow({
   onAdoptRewrite,
   onCancelRewrite,
   onCopySentence,
+  onInsertPairAfter,
+  onMergeWithNext,
+  onDeletePair,
 }: SentencePairRowProps) {
   const isConflict = pair.status === "conflict";
   const zhPlaceholder =
@@ -110,6 +122,7 @@ export function SentencePairRow({
       data-hovered={isHovered ? "true" : "false"}
       data-active={isActive ? "true" : "false"}
       data-conflict={isConflict ? "true" : "false"}
+      data-search-dimmed={isSearchHidden ? "true" : "false"}
       className="sentence-pair-row"
       onMouseLeave={() => onHoverLeave(pair.id)}
     >
@@ -122,6 +135,8 @@ export function SentencePairRow({
         lang="en"
         text={pair.en}
         isFocusedCell={focusedLang === "en"}
+        hasNextInBlock={hasNextInBlock}
+        canDeletePair={canDeletePair}
         typoIssues={enTypoIssues}
         openTypoId={openTypoId}
         onOpenTypo={onOpenTypo}
@@ -135,6 +150,9 @@ export function SentencePairRow({
         onCompositionEndCell={onCompositionEndCell}
         onQuickRewrite={onRequestRewriteStyle}
         onCopySentence={onCopySentence}
+        onInsertPairAfter={onInsertPairAfter}
+        onMergeWithNext={onMergeWithNext}
+        onDeletePair={onDeletePair}
       />
 
       <SentenceCell
@@ -143,6 +161,8 @@ export function SentencePairRow({
         text={pair.zh}
         placeholder={zhPlaceholder}
         isFocusedCell={focusedLang === "zh"}
+        hasNextInBlock={hasNextInBlock}
+        canDeletePair={canDeletePair}
         typoIssues={zhTypoIssues}
         openTypoId={openTypoId}
         onOpenTypo={onOpenTypo}
@@ -156,6 +176,9 @@ export function SentencePairRow({
         onCompositionEndCell={onCompositionEndCell}
         onQuickRewrite={onRequestRewriteStyle}
         onCopySentence={onCopySentence}
+        onInsertPairAfter={onInsertPairAfter}
+        onMergeWithNext={onMergeWithNext}
+        onDeletePair={onDeletePair}
       />
 
       {pair.status !== "idle" && (
@@ -184,7 +207,7 @@ export function SentencePairRow({
               <span>
                 {pair.errorMessage ??
                   (pair.status === "missing_key"
-                    ? "未配置 GEMINI_API_KEY，无法调用在线翻译。"
+                    ? "未检测到可用密钥，可点击右上角「客定 API」填入密钥或配置服务端 GEMINI_API_KEY。"
                     : "该句翻译请求失败。")}
               </span>
               <button
@@ -256,6 +279,7 @@ export function SentencePairRow({
                   data-testid={`inline-rewrite-style-${st}`}
                   data-selected={rewriteProposal.style === st ? "true" : "false"}
                   className="style-pill-btn"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() =>
                     onRequestRewriteStyle(pair.id, rewriteProposal.lang, st)
                   }
@@ -302,6 +326,7 @@ export function SentencePairRow({
                     <button
                       type="button"
                       className="btn btn-xs"
+                      onMouseDown={(e) => e.preventDefault()}
                       onClick={() =>
                         onRequestRewriteStyle(
                           pair.id,
@@ -324,6 +349,7 @@ export function SentencePairRow({
               id="cancel-rewrite-btn"
               data-testid="cancel-rewrite-btn"
               className="btn btn-sm"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={onCancelRewrite}
             >
               取消
@@ -334,6 +360,7 @@ export function SentencePairRow({
               data-testid="adopt-rewrite-btn"
               className="btn btn-primary btn-sm"
               disabled={rewriteProposal.status !== "ready"}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={onAdoptRewrite}
             >
               采用

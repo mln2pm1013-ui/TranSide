@@ -7,6 +7,10 @@ import {
   parseUploadedFile,
 } from "@/lib/docParser";
 import {
+  buildBilingualDocxBytes,
+  buildChineseDocxBytes,
+} from "@/lib/docxBuilder";
+import {
   createInitialEditorState,
   directionForEditedLanguage,
   editorReducer,
@@ -22,20 +26,44 @@ import {
 } from "@/lib/exportFormatter";
 import { createSampleDocument } from "@/lib/sampleDocument";
 import {
+  DOMAIN_PRESET_LABELS,
   REWRITE_STYLE_LABELS,
   type ActiveSelection,
   type ApiErrorPayload,
   type BilingualDocument,
+  type CustomClientSettings,
+  type GlossaryEntry,
+  type GlossaryTermPair,
   type Language,
   type RewriteStyle,
   type TranslationDirection,
   type TypoIssue,
 } from "@/lib/types";
+import { ApiSettingsModal } from "./ApiSettingsModal";
+import { GlossaryDrawer } from "./GlossaryDrawer";
 import { SentencePairRow } from "./SentencePairRow";
 
 const DEBOUNCE_DELAY_MS = 700;
 const BATCH_CONCURRENCY = 2;
 const TYPO_BATCH_SIZE = 15;
+
+const STORAGE_KEY_SETTINGS = "transide_byok_settings_v2";
+const STORAGE_KEY_GLOSSARY = "transide_glossary_v2";
+
+const DEFAULT_CLIENT_SETTINGS: CustomClientSettings = {
+  apiKey: "",
+  model: "gemini-2.5-flash",
+  rememberInBrowser: false,
+  domainPreset: "general",
+  customInstruction: "",
+};
+
+const SAMPLE_GLOSSARY_TERMS: Array<{ en: string; zh: string }> = [
+  { en: "calibration log", zh: "标定日志" },
+  { en: "thermocouples", zh: "热电偶" },
+  { en: "optical probes", zh: "光学探针" },
+  { en: "thermal drift", zh: "热漂移" },
+];
 
 const QUICK_DEMO_PASTE_TEXT = `# Field Calibration Summary
 Dr. Carter recorded 3.14 volts across the optical bridge, e.g. under low-temperature stress. Signal stability exceeded baseline expectations.
@@ -94,7 +122,7 @@ export function BilingualEditorApp({
     return next;
   }, []);
 
-  const [apiStatus, setApiStatus] = useState<
+  const [serverApiStatus, setServerApiStatus] = useState<
     "checking" | "configured" | "missing"
   >(
     initialApiConfigured === undefined
@@ -103,12 +131,83 @@ export function BilingualEditorApp({
         ? "configured"
         : "missing"
   );
-  const [modelName, setModelName] = useState<string>(initialModelName);
-  const apiConfigured = apiStatus === "configured";
+  const [serverModelName, setServerModelName] =
+    useState<string>(initialModelName);
+
+  // V2 Custom BYOK & Domain Preferences
+  const [clientSettings, setClientSettings] = useState<CustomClientSettings>(
+    DEFAULT_CLIENT_SETTINGS
+  );
+  const clientSettingsRef = useRef<CustomClientSettings>(clientSettings);
+
+  const [isSettingsModalOpen, setIsSettingsModalOpen] =
+    useState<boolean>(false);
+
+  // V2 Terminology Glossary
+  const [glossaryEntries, setGlossaryEntries] = useState<GlossaryEntry[]>([]);
+  const glossaryRef = useRef<GlossaryEntry[]>(glossaryEntries);
+  const [isGlossaryOpen, setIsGlossaryOpen] = useState<boolean>(false);
+
+  // V2 Search & Filter
+  const [isSearchOpen, setIsSearchOpen] = useState<boolean>(false);
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [onlyIssuesFilter, setOnlyIssuesFilter] = useState<boolean>(false);
+
+  const hasUserByokKey = clientSettings.apiKey.trim().length > 0;
+  const effectiveApiReady =
+    hasUserByokKey || serverApiStatus === "configured";
+  const effectiveModelName =
+    clientSettings.model.trim() || serverModelName || "gemini-2.5-flash";
 
   const [isConfigBannerCollapsed, setIsConfigBannerCollapsed] =
     useState<boolean>(false);
   const [showSetupSteps, setShowSetupSteps] = useState<boolean>(false);
+
+  // Hydrate opt-in localStorage settings & glossary asynchronously after mount
+  useEffect(() => {
+    queueMicrotask(() => {
+      try {
+        const rawSettings = window.localStorage.getItem(STORAGE_KEY_SETTINGS);
+        if (rawSettings) {
+          const parsed = JSON.parse(rawSettings) as Partial<CustomClientSettings>;
+          if (parsed && parsed.rememberInBrowser) {
+            const hydrated: CustomClientSettings = {
+              apiKey: typeof parsed.apiKey === "string" ? parsed.apiKey : "",
+              model:
+                typeof parsed.model === "string" && parsed.model.trim()
+                  ? parsed.model
+                  : "gemini-2.5-flash",
+              rememberInBrowser: true,
+              domainPreset:
+                parsed.domainPreset === "academic" ||
+                parsed.domainPreset === "technical" ||
+                parsed.domainPreset === "business" ||
+                parsed.domainPreset === "literary"
+                  ? parsed.domainPreset
+                  : "general",
+              customInstruction:
+                typeof parsed.customInstruction === "string"
+                  ? parsed.customInstruction
+                  : "",
+            };
+            clientSettingsRef.current = hydrated;
+            setClientSettings(hydrated);
+          }
+        }
+
+        const rawGlossary = window.localStorage.getItem(STORAGE_KEY_GLOSSARY);
+        if (rawGlossary) {
+          const parsedG = JSON.parse(rawGlossary) as GlossaryEntry[];
+          if (Array.isArray(parsedG)) {
+            glossaryRef.current = parsedG;
+            setGlossaryEntries(parsedG);
+          }
+        }
+      } catch {
+        // ignore storage errors in restricted environments
+      }
+    });
+  }, []);
 
   useEffect(() => {
     if (initialApiConfigured !== undefined) return;
@@ -117,11 +216,11 @@ export function BilingualEditorApp({
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { configured?: boolean; model?: string } | null) => {
         if (!active || !data) return;
-        setApiStatus(data.configured ? "configured" : "missing");
-        if (data.model) setModelName(data.model);
+        setServerApiStatus(data.configured ? "configured" : "missing");
+        if (data.model) setServerModelName(data.model);
       })
       .catch(() => {
-        if (active) setApiStatus("missing");
+        if (active) setServerApiStatus("missing");
       });
     return () => {
       active = false;
@@ -161,6 +260,7 @@ export function BilingualEditorApp({
   const dragDepthRef = useRef<number>(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const requestCounterRef = useRef<number>(100);
+  const pairUidCounterRef = useRef<number>(1);
   const batchGenerationRef = useRef<number>(0);
   const debounceTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
     new Map()
@@ -175,6 +275,26 @@ export function BilingualEditorApp({
       setToastMessage(null);
       toastTimerRef.current = null;
     }, 2400);
+  }, []);
+
+  const buildRequestAuthHeaders = useCallback((): Record<string, string> => {
+    const cfg = clientSettingsRef.current;
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    if (cfg.apiKey.trim()) {
+      headers["x-user-gemini-key"] = cfg.apiKey.trim();
+    }
+    if (cfg.model.trim()) {
+      headers["x-user-gemini-model"] = cfg.model.trim();
+    }
+    return headers;
+  }, []);
+
+  const getActiveGlossaryPairs = useCallback((): GlossaryTermPair[] => {
+    return glossaryRef.current
+      .filter((g) => g.enabled && g.en.trim() && g.zh.trim())
+      .map((g) => ({ en: g.en.trim(), zh: g.zh.trim() }));
   }, []);
 
   const clearPairDebounce = useCallback((pairId: string) => {
@@ -252,11 +372,12 @@ export function BilingualEditorApp({
         params.pairId,
         sourceLang
       );
+      const cfg = clientSettingsRef.current;
 
       try {
         const res = await fetch("/api/translate", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: buildRequestAuthHeaders(),
           body: JSON.stringify({
             text: params.sourceText,
             sourceLang,
@@ -264,6 +385,9 @@ export function BilingualEditorApp({
             contextBefore: ctx.contextBefore,
             contextAfter: ctx.contextAfter,
             isHeading: ctx.isHeading,
+            glossary: getActiveGlossaryPairs(),
+            domainPreset: cfg.domainPreset,
+            customInstruction: cfg.customInstruction || undefined,
           }),
         });
 
@@ -276,11 +400,13 @@ export function BilingualEditorApp({
           }
 
           if (payload.code === "MISSING_API_KEY" || res.status === 503) {
-            setApiStatus("missing");
+            if (!clientSettingsRef.current.apiKey.trim()) {
+              setServerApiStatus("missing");
+            }
             setIsConfigBannerCollapsed(false);
             setMissingKeyAlert(
               payload.error ||
-                "服务端尚未配置 GEMINI_API_KEY。请在环境变量或 .env.local 中填入密钥后重试。"
+                "未检测到可用密钥。可点击右上角「客定 API」填入你自己的免费 Gemini API Key。"
             );
             dispatch({
               type: "FAIL_TRANSLATION",
@@ -288,7 +414,8 @@ export function BilingualEditorApp({
               requestId: params.requestId,
               status: "missing_key",
               errorMessage:
-                payload.error || "未配置 GEMINI_API_KEY，配置后可点击重试。",
+                payload.error ||
+                "未配置 GEMINI_API_KEY，可点击右上角「客定 API」填入密钥后重试。",
             });
             return { missingKey: true };
           }
@@ -304,7 +431,9 @@ export function BilingualEditorApp({
         }
 
         const data = (await res.json()) as { translation: string };
-        setApiStatus("configured");
+        if (!clientSettingsRef.current.apiKey.trim()) {
+          setServerApiStatus("configured");
+        }
         setMissingKeyAlert(null);
 
         dispatch({
@@ -327,7 +456,7 @@ export function BilingualEditorApp({
         return {};
       }
     },
-    [dispatch]
+    [buildRequestAuthHeaders, dispatch, getActiveGlossaryPairs]
   );
 
   const triggerPairTranslation = useCallback(
@@ -442,7 +571,8 @@ export function BilingualEditorApp({
             haltedByMissingKey = true;
             dispatch({
               type: "MARK_QUEUED_MISSING_KEY",
-              errorMessage: "未配置 GEMINI_API_KEY，配置后可点击重试翻译该句。",
+              errorMessage:
+                "未配置 GEMINI_API_KEY，可点击右上角「客定 API」填入密钥后重试。",
             });
             setBatchProgress({
               running: false,
@@ -499,6 +629,186 @@ export function BilingualEditorApp({
     dispatch({ type: "LOAD_DOCUMENT", document: createSampleDocument() });
     showToast("已恢复内置双语示例文稿");
   }, [clearAllDebounceTimers, dispatch, showToast]);
+
+  // --- V2 BYOK Settings & Glossary Handlers ---
+
+  const handleRetryAllFailed = useCallback(async () => {
+    const failedPairs: Array<{ id: string; dir: TranslationDirection }> = [];
+    for (const block of stateRef.current.document.blocks) {
+      for (const pair of block.pairs) {
+        if (pair.status === "error" || pair.status === "missing_key") {
+          failedPairs.push({
+            id: pair.id,
+            dir: pair.activeDirection ?? "en-to-zh",
+          });
+        }
+      }
+    }
+    for (const item of failedPairs) {
+      const outcome = await triggerPairTranslation(item.id, item.dir, false);
+      if (outcome.missingKey) break;
+    }
+  }, [triggerPairTranslation]);
+
+  const handleSaveClientSettings = useCallback(
+    (next: CustomClientSettings) => {
+      clientSettingsRef.current = next;
+      setClientSettings(next);
+      setIsSettingsModalOpen(false);
+
+      try {
+        if (next.rememberInBrowser) {
+          window.localStorage.setItem(
+            STORAGE_KEY_SETTINGS,
+            JSON.stringify(next)
+          );
+        } else {
+          window.localStorage.removeItem(STORAGE_KEY_SETTINGS);
+        }
+      } catch {
+        // ignore storage restrictions
+      }
+
+      if (next.apiKey.trim()) {
+        setMissingKeyAlert(null);
+        showToast("已启用你的客定 API 设置");
+        // Automatically retry any pending missing_key rows!
+        const hasPendingMissing = stateRef.current.document.blocks.some((b) =>
+          b.pairs.some((p) => p.status === "missing_key")
+        );
+        if (hasPendingMissing) {
+          void handleRetryAllFailed();
+        }
+      } else {
+        showToast("已更新翻译偏好设置");
+      }
+    },
+    [handleRetryAllFailed, showToast]
+  );
+
+  const handleClearByokKey = useCallback(() => {
+    const cleared: CustomClientSettings = {
+      ...clientSettingsRef.current,
+      apiKey: "",
+      rememberInBrowser: false,
+    };
+    clientSettingsRef.current = cleared;
+    setClientSettings(cleared);
+    try {
+      window.localStorage.removeItem(STORAGE_KEY_SETTINGS);
+    } catch {
+      // ignore
+    }
+    showToast("已清除浏览器中的自定义密钥");
+  }, [showToast]);
+
+  const persistGlossary = useCallback((next: GlossaryEntry[]) => {
+    glossaryRef.current = next;
+    setGlossaryEntries(next);
+    try {
+      window.localStorage.setItem(STORAGE_KEY_GLOSSARY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleAddGlossaryEntry = useCallback(
+    (en: string, zh: string) => {
+      const exists = glossaryRef.current.some(
+        (g) => g.en.toLowerCase() === en.toLowerCase()
+      );
+      const updated = exists
+        ? glossaryRef.current.map((g) =>
+            g.en.toLowerCase() === en.toLowerCase()
+              ? { ...g, zh, enabled: true }
+              : g
+          )
+        : [
+            ...glossaryRef.current,
+            {
+              id: `gl-${Date.now().toString(36)}-${glossaryRef.current.length + 1}`,
+              en,
+              zh,
+              enabled: true,
+            },
+          ];
+      persistGlossary(updated);
+      showToast(`已锁定术语：${en} → ${zh}`);
+    },
+    [persistGlossary, showToast]
+  );
+
+  const handleToggleGlossaryEntry = useCallback(
+    (id: string) => {
+      const updated = glossaryRef.current.map((g) =>
+        g.id === id ? { ...g, enabled: !g.enabled } : g
+      );
+      persistGlossary(updated);
+    },
+    [persistGlossary]
+  );
+
+  const handleRemoveGlossaryEntry = useCallback(
+    (id: string) => {
+      const updated = glossaryRef.current.filter((g) => g.id !== id);
+      persistGlossary(updated);
+    },
+    [persistGlossary]
+  );
+
+  const handleLoadSampleGlossary = useCallback(() => {
+    let next = [...glossaryRef.current];
+    for (const item of SAMPLE_GLOSSARY_TERMS) {
+      if (!next.some((g) => g.en.toLowerCase() === item.en.toLowerCase())) {
+        next = [
+          ...next,
+          {
+            id: `gl-sample-${next.length + 1}`,
+            en: item.en,
+            zh: item.zh,
+            enabled: true,
+          },
+        ];
+      }
+    }
+    persistGlossary(next);
+    showToast("已载入 4 条科研示例术语");
+  }, [persistGlossary, showToast]);
+
+  // --- V2 Structural Sentence-Pair Editing ---
+
+  const handleInsertPairAfter = useCallback(
+    (pairId: string) => {
+      const newPairId = `custom-pair-${Date.now().toString(36)}-${pairUidCounterRef.current++}`;
+      dispatch({ type: "INSERT_PAIR_AFTER", pairId, newPairId });
+      showToast("已在下方插入新句对");
+      requestAnimationFrame(() => {
+        const el = document.getElementById(
+          `input-${newPairId}-en`
+        ) as HTMLTextAreaElement | null;
+        el?.focus();
+      });
+    },
+    [dispatch, showToast]
+  );
+
+  const handleMergeWithNext = useCallback(
+    (pairId: string) => {
+      clearPairDebounce(pairId);
+      dispatch({ type: "MERGE_PAIR_WITH_NEXT", pairId });
+      showToast("已合并相邻两句对");
+    },
+    [clearPairDebounce, dispatch, showToast]
+  );
+
+  const handleDeletePair = useCallback(
+    (pairId: string) => {
+      clearPairDebounce(pairId);
+      dispatch({ type: "DELETE_PAIR", pairId });
+      showToast("已删除空句对");
+    },
+    [clearPairDebounce, dispatch, showToast]
+  );
 
   // --- File Upload & Drag-and-Drop ---
 
@@ -696,24 +1006,6 @@ export function BilingualEditorApp({
     [clearPairDebounce, triggerPairTranslation]
   );
 
-  const handleRetryAllFailed = useCallback(async () => {
-    const failedPairs: Array<{ id: string; dir: TranslationDirection }> = [];
-    for (const block of stateRef.current.document.blocks) {
-      for (const pair of block.pairs) {
-        if (pair.status === "error" || pair.status === "missing_key") {
-          failedPairs.push({
-            id: pair.id,
-            dir: pair.activeDirection ?? "en-to-zh",
-          });
-        }
-      }
-    }
-    for (const item of failedPairs) {
-      const outcome = await triggerPairTranslation(item.id, item.dir, false);
-      if (outcome.missingKey) break;
-    }
-  }, [triggerPairTranslation]);
-
   const handleResolveConflict = useCallback(
     (pairId: string, direction: TranslationDirection) => {
       clearPairDebounce(pairId);
@@ -750,16 +1042,20 @@ export function BilingualEditorApp({
       const combinedContext = [ctx.contextBefore, ctx.contextAfter]
         .filter(Boolean)
         .join(" ");
+      const cfg = clientSettingsRef.current;
 
       try {
         const res = await fetch("/api/rewrite", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: buildRequestAuthHeaders(),
           body: JSON.stringify({
             text: sourceText,
             lang,
             style,
             context: combinedContext || undefined,
+            glossary: getActiveGlossaryPairs(),
+            domainPreset: cfg.domainPreset,
+            customInstruction: cfg.customInstruction || undefined,
           }),
         });
 
@@ -773,18 +1069,21 @@ export function BilingualEditorApp({
             // ignore
           }
           if (payload.code === "MISSING_API_KEY" || res.status === 503) {
-            setApiStatus("missing");
+            if (!clientSettingsRef.current.apiKey.trim()) {
+              setServerApiStatus("missing");
+            }
             setIsConfigBannerCollapsed(false);
             setMissingKeyAlert(
               payload.error ||
-                "服务端尚未配置 GEMINI_API_KEY，无法调用在线改写。"
+                "未检测到可用密钥，可点击右上角「客定 API」填入你的免费 Gemini API Key。"
             );
             dispatch({
               type: "FAIL_REWRITE",
               requestId: reqId,
               status: "missing_key",
               errorMessage:
-                payload.error || "未配置 GEMINI_API_KEY，请配置后重试。",
+                payload.error ||
+                "未配置密钥，请点击右上角「客定 API」配置后重试。",
             });
             return;
           }
@@ -799,7 +1098,9 @@ export function BilingualEditorApp({
         }
 
         const data = (await res.json()) as { rewritten: string };
-        setApiStatus("configured");
+        if (!clientSettingsRef.current.apiKey.trim()) {
+          setServerApiStatus("configured");
+        }
         setMissingKeyAlert(null);
         dispatch({
           type: "COMPLETE_REWRITE",
@@ -815,7 +1116,7 @@ export function BilingualEditorApp({
         });
       }
     },
-    [dispatch]
+    [buildRequestAuthHeaders, dispatch, getActiveGlossaryPairs]
   );
 
   const handleAdoptRewrite = useCallback(() => {
@@ -881,7 +1182,7 @@ export function BilingualEditorApp({
         const chunk = allPairs.slice(i, i + TYPO_BATCH_SIZE);
         const res = await fetch("/api/check-typos", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: buildRequestAuthHeaders(),
           body: JSON.stringify({ items: chunk }),
         });
 
@@ -895,11 +1196,13 @@ export function BilingualEditorApp({
             // ignore
           }
           if (payload.code === "MISSING_API_KEY" || res.status === 503) {
-            setApiStatus("missing");
+            if (!clientSettingsRef.current.apiKey.trim()) {
+              setServerApiStatus("missing");
+            }
             setIsConfigBannerCollapsed(false);
             const msg =
               payload.error ||
-              "服务端尚未配置 GEMINI_API_KEY，无法调用错字检查。";
+              "未检测到可用密钥，可点击右上角「客定 API」填入你的免费 Gemini API Key。";
             setMissingKeyAlert(msg);
             dispatch({
               type: "FAIL_TYPO_CHECK",
@@ -923,7 +1226,9 @@ export function BilingualEditorApp({
         }
       }
 
-      setApiStatus("configured");
+      if (!clientSettingsRef.current.apiKey.trim()) {
+        setServerApiStatus("configured");
+      }
       setMissingKeyAlert(null);
       dispatch({
         type: "COMPLETE_TYPO_CHECK",
@@ -936,7 +1241,7 @@ export function BilingualEditorApp({
         message: "网络连接异常，错字检查未能完成。",
       });
     }
-  }, [dispatch]);
+  }, [buildRequestAuthHeaders, dispatch]);
 
   const handleApplyTypo = useCallback(
     (issueId: string) => {
@@ -1005,7 +1310,7 @@ export function BilingualEditorApp({
     [dispatch]
   );
 
-  // --- Copy & Export Handlers ---
+  // --- Copy & Export Handlers (.docx, .md, .txt, Clipboard) ---
 
   const copyTextToClipboard = useCallback(
     async (content: string, successLabel: string) => {
@@ -1034,7 +1339,18 @@ export function BilingualEditorApp({
     [copyTextToClipboard]
   );
 
-  const handleDownloadFile = useCallback(
+  const triggerBlobDownload = useCallback((blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }, []);
+
+  const handleDownloadTextFile = useCallback(
     (format: "md" | "txt") => {
       setIsExportMenuOpen(false);
       const content = formatBilingualText(
@@ -1048,20 +1364,40 @@ export function BilingualEditorApp({
       const blob = new Blob([content], {
         type: "text/plain;charset=utf-8",
       });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `${safeTitle}-双语对照.${format}`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
-      showToast(`已下载 ${safeTitle}-双语对照.${format}`);
+      const filename = `${safeTitle}-双语对照.${format}`;
+      triggerBlobDownload(blob, filename);
+      showToast(`已下载 ${filename}`);
     },
-    [showToast]
+    [showToast, triggerBlobDownload]
   );
 
-  // Pre-group typo issues by `${pairId}:${lang}` for O(1) per-row lookup
+  const handleDownloadDocxFile = useCallback(
+    async (mode: "bilingual" | "zh-only") => {
+      setIsExportMenuOpen(false);
+      const safeTitle =
+        stateRef.current.document.title
+          .replace(/[\\/:*?"<>|]+/g, "-")
+          .trim() || "transide";
+      try {
+        const bytes =
+          mode === "bilingual"
+            ? await buildBilingualDocxBytes(stateRef.current.document)
+            : await buildChineseDocxBytes(stateRef.current.document);
+        const blob = new Blob([bytes as unknown as BlobPart], {
+          type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        });
+        const suffix = mode === "bilingual" ? "双语对照" : "纯中文译文";
+        const filename = `${safeTitle}-${suffix}.docx`;
+        triggerBlobDownload(blob, filename);
+        showToast(`已导出 Word 文档：${filename}`);
+      } catch {
+        showToast("生成 .docx 文件失败，请稍后重试");
+      }
+    },
+    [showToast, triggerBlobDownload]
+  );
+
+  // Pre-group typo issues by `${pairId}:${lang}`
   const typoIssuesByCell = useMemo(() => {
     const map = new Map<string, TypoIssue[]>();
     for (const issue of state.typoIssues) {
@@ -1087,6 +1423,11 @@ export function BilingualEditorApp({
     [state.typoIssues]
   );
 
+  const activeGlossaryCount = useMemo(
+    () => glossaryEntries.filter((g) => g.enabled).length,
+    [glossaryEntries]
+  );
+
   const pastePreviewStats = useMemo(() => {
     const trimmed = pasteText.trim();
     if (!trimmed) return null;
@@ -1097,26 +1438,65 @@ export function BilingualEditorApp({
     return { paragraphs, words };
   }, [pasteText]);
 
-  // Precompute global sentence indices across blocks
+  // Precompute global sentence indices & search/filter visibility across blocks
   const blockWithIndices = useMemo(() => {
+    const normalizedQuery = searchQuery.trim().toLowerCase();
     const result: Array<{
       block: ExtendedBilingualDocument["blocks"][number];
       items: Array<{
         pair: ExtendedBilingualDocument["blocks"][number]["pairs"][number];
         index: number;
+        hasNextInBlock: boolean;
+        isSearchHidden: boolean;
       }>;
     }> = [];
     let nextIndex = 1;
+    let visibleCount = 0;
+
     for (const block of state.document.blocks) {
       const items = [];
-      for (const pair of block.pairs) {
-        items.push({ pair, index: nextIndex });
+      for (let i = 0; i < block.pairs.length; i++) {
+        const pair = block.pairs[i];
+        const matchesSearch =
+          !normalizedQuery ||
+          pair.en.toLowerCase().includes(normalizedQuery) ||
+          pair.zh.toLowerCase().includes(normalizedQuery);
+
+        const hasOpenTypo =
+          (typoIssuesByCell.get(`${pair.id}:en`)?.length ?? 0) > 0 ||
+          (typoIssuesByCell.get(`${pair.id}:zh`)?.length ?? 0) > 0;
+        const hasIssueStatus =
+          pair.status === "conflict" ||
+          pair.status === "error" ||
+          pair.status === "missing_key" ||
+          hasOpenTypo;
+
+        const matchesFilter = !onlyIssuesFilter || hasIssueStatus;
+        const hidden = !(matchesSearch && matchesFilter);
+        if (!hidden) visibleCount += 1;
+
+        items.push({
+          pair,
+          index: nextIndex,
+          hasNextInBlock: i + 1 < block.pairs.length,
+          isSearchHidden: hidden,
+        });
         nextIndex += 1;
       }
       result.push({ block, items });
     }
-    return result;
-  }, [state.document.blocks]);
+    return { blocks: result, visibleCount };
+  }, [
+    onlyIssuesFilter,
+    searchQuery,
+    state.document.blocks,
+    typoIssuesByCell,
+  ]);
+
+  const showMissingKeyBanner =
+    !hasUserByokKey &&
+    serverApiStatus === "missing" &&
+    !isConfigBannerCollapsed;
 
   return (
     <div
@@ -1162,11 +1542,45 @@ export function BilingualEditorApp({
               <span>TranSide 英中对照翻译编辑器</span>
             </h1>
             <span className="brand-subtitle">
-              逐句对齐 · 双栏直接编辑 · 自动双向重译
+              逐句对齐 · 双栏直接编辑 · 客定 API 与术语库
             </span>
           </div>
 
           <div className="entry-actions">
+            <button
+              type="button"
+              id="api-settings-btn"
+              data-testid="api-settings-btn"
+              className="btn"
+              title="配置你自己的 Gemini API 密钥、模型与领域文风（BYOK）"
+              onClick={() => setIsSettingsModalOpen(true)}
+            >
+              <span
+                className={`status-dot ${
+                  effectiveApiReady ? "status-dot-ready" : "status-dot-demo"
+                }`}
+                aria-hidden="true"
+              />
+              <span>
+                {hasUserByokKey ? "客定 API (已启用)" : "客定 API"}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              id="glossary-btn"
+              data-testid="glossary-btn"
+              className="btn"
+              aria-expanded={isGlossaryOpen}
+              onClick={() => setIsGlossaryOpen((prev) => !prev)}
+            >
+              <span>
+                {activeGlossaryCount > 0
+                  ? `术语表 (${activeGlossaryCount})`
+                  : "术语表"}
+              </span>
+            </button>
+
             <input
               ref={fileInputRef}
               id="file-upload-input"
@@ -1232,6 +1646,16 @@ export function BilingualEditorApp({
           </div>
         </div>
       </header>
+
+      <GlossaryDrawer
+        isOpen={isGlossaryOpen}
+        entries={glossaryEntries}
+        onAddEntry={handleAddGlossaryEntry}
+        onToggleEntry={handleToggleGlossaryEntry}
+        onRemoveEntry={handleRemoveGlossaryEntry}
+        onLoadSampleTerms={handleLoadSampleGlossary}
+        onClose={() => setIsGlossaryOpen(false)}
+      />
 
       {isPasteOpen && (
         <section
@@ -1312,7 +1736,7 @@ export function BilingualEditorApp({
       )}
 
       <div className="banners-stack">
-        {apiStatus === "missing" && !isConfigBannerCollapsed && (
+        {showMissingKeyBanner && (
           <div
             className="notice-banner notice-banner-amber"
             role="status"
@@ -1320,15 +1744,16 @@ export function BilingualEditorApp({
           >
             <div style={{ flex: 1 }}>
               <div>
-                <strong>当前未配置服务端密钥（示例体验模式）：</strong>
+                <strong>当前处于示例体验模式（尚未配置密钥）：</strong>
                 {missingKeyAlert ? (
                   <span> {missingKeyAlert} </span>
                 ) : (
                   <span>
-                    已加载内置双语示例，可直接体验双栏排版、句对高亮与就地编辑。需要调用在线
-                    Gemini 翻译、改写或查错字时，在服务端环境变量或{" "}
-                    <code>.env.local</code> 中配置 <code>GEMINI_API_KEY</code>{" "}
-                    即可。
+                    你可直接体验双栏排版、句对高亮、结构调整与导出功能；若需开启实时
+                    Gemini 双向翻译、改写与错字检查，点击右上角{" "}
+                    <strong>「客定 API」</strong>{" "}
+                    即可填入你自己的免费密钥（也支持服务端配置{" "}
+                    <code>GEMINI_API_KEY</code>）。
                   </span>
                 )}
               </div>
@@ -1336,24 +1761,25 @@ export function BilingualEditorApp({
               {showSetupSteps && (
                 <div className="setup-steps-box">
                   <div className="setup-step-card">
-                    <strong>1. 免费获取密钥</strong>
+                    <strong>方式 A：访客自带密钥 (BYOK)</strong>
                     <div>
-                      前往 Google AI Studio 点击 Get API key 即可免费生成（无需绑卡，默认享有免费层额度）。
+                      点击右上角「客定 API」，粘贴你在 Google AI Studio
+                      免费申请的 Key（默认仅保存在当前页面内存，关闭即销毁）。
                     </div>
                   </div>
                   <div className="setup-step-card">
-                    <strong>2. Vercel 部署配置</strong>
+                    <strong>方式 B：Vercel 环境变量</strong>
                     <div>
-                      在 Vercel 项目的 Settings → Environment Variables 中添加{" "}
-                      <code>GEMINI_API_KEY</code> 后重新部署。
+                      若为私有部署，可在 Vercel 项目 Settings → Environment
+                      Variables 添加 <code>GEMINI_API_KEY</code> 后 Redeploy。
                     </div>
                   </div>
                   <div className="setup-step-card">
-                    <strong>3. 本地开发配置</strong>
+                    <strong>方式 C：本地 .env.local</strong>
                     <div>
-                      复制 <code>.env.example</code> 为 <code>.env.local</code>
-                      ，填入 <code>GEMINI_API_KEY=...</code> 后重启{" "}
-                      <code>npm run dev</code>。
+                      本地开发复制 <code>.env.example</code> 为{" "}
+                      <code>.env.local</code> 并填入 <code>GEMINI_API_KEY</code>
+                      。
                     </div>
                   </div>
                 </div>
@@ -1363,10 +1789,17 @@ export function BilingualEditorApp({
             <div className="notice-actions">
               <button
                 type="button"
+                className="btn btn-xs"
+                onClick={() => setIsSettingsModalOpen(true)}
+              >
+                填入我的 API
+              </button>
+              <button
+                type="button"
                 className="btn btn-ghost btn-xs"
                 onClick={() => setShowSetupSteps((prev) => !prev)}
               >
-                {showSetupSteps ? "收起步骤" : "配置指南"}
+                {showSetupSteps ? "收起说明" : "说明"}
               </button>
               <button
                 type="button"
@@ -1374,7 +1807,7 @@ export function BilingualEditorApp({
                 aria-label="收起密钥提示"
                 onClick={() => setIsConfigBannerCollapsed(true)}
               >
-                收起
+                ✕
               </button>
             </div>
           </div>
@@ -1454,29 +1887,22 @@ export function BilingualEditorApp({
 
             <button
               type="button"
-              className={`api-status-pill ${
-                !apiConfigured ? "api-status-pill-clickable" : ""
-              }`}
-              title={
-                apiConfigured
-                  ? `服务端模型：${modelName}`
-                  : "点击展开 GEMINI_API_KEY 配置说明"
-              }
-              onClick={() => {
-                if (!apiConfigured) {
-                  setIsConfigBannerCollapsed(false);
-                  setShowSetupSteps(true);
-                }
-              }}
+              className="api-status-pill api-status-pill-clickable"
+              title={`当前模型：${effectiveModelName} · 文风：${DOMAIN_PRESET_LABELS[clientSettings.domainPreset]}（点击修改客定设置）`}
+              onClick={() => setIsSettingsModalOpen(true)}
             >
               <span
                 className={`status-dot ${
-                  apiConfigured ? "status-dot-ready" : "status-dot-demo"
+                  effectiveApiReady ? "status-dot-ready" : "status-dot-demo"
                 }`}
                 aria-hidden="true"
               />
               <span>
-                {apiConfigured ? "Gemini 服务就绪" : "未配置密钥 · 示例可编辑"}
+                {hasUserByokKey
+                  ? `客定密钥 · ${DOMAIN_PRESET_LABELS[clientSettings.domainPreset]}`
+                  : effectiveApiReady
+                    ? `Gemini 就绪 · ${DOMAIN_PRESET_LABELS[clientSettings.domainPreset]}`
+                    : "示例模式 · 点击配 API"}
               </span>
             </button>
 
@@ -1585,6 +2011,25 @@ export function BilingualEditorApp({
                   : "检查错字"}
             </button>
 
+            <button
+              type="button"
+              id="toggle-search-btn"
+              data-testid="toggle-search-btn"
+              className="btn btn-sm"
+              aria-expanded={isSearchOpen}
+              onClick={() => {
+                setIsSearchOpen((prev) => {
+                  if (prev) {
+                    setSearchQuery("");
+                    setOnlyIssuesFilter(false);
+                  }
+                  return !prev;
+                });
+              }}
+            >
+              搜索
+            </button>
+
             <span className="toolbar-divider" aria-hidden="true" />
 
             <div
@@ -1635,6 +2080,26 @@ export function BilingualEditorApp({
                   <button
                     type="button"
                     role="menuitem"
+                    data-testid="export-download-bilingual-docx"
+                    className="dropdown-item-btn"
+                    onClick={() => void handleDownloadDocxFile("bilingual")}
+                  >
+                    <span>下载双语 .docx</span>
+                    <span className="dropdown-item-desc">Word 双栏表</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="export-download-zh-docx"
+                    className="dropdown-item-btn"
+                    onClick={() => void handleDownloadDocxFile("zh-only")}
+                  >
+                    <span>下载中文 .docx</span>
+                    <span className="dropdown-item-desc">Word 纯译文</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
                     data-testid="export-copy-zh"
                     className="dropdown-item-btn"
                     onClick={() =>
@@ -1645,7 +2110,7 @@ export function BilingualEditorApp({
                     }
                   >
                     <span>复制中文译文</span>
-                    <span className="dropdown-item-desc">纯译文</span>
+                    <span className="dropdown-item-desc">剪贴板</span>
                   </button>
                   <button
                     type="button"
@@ -1667,17 +2132,17 @@ export function BilingualEditorApp({
                     role="menuitem"
                     data-testid="export-download-md"
                     className="dropdown-item-btn"
-                    onClick={() => handleDownloadFile("md")}
+                    onClick={() => handleDownloadTextFile("md")}
                   >
                     <span>下载双语 .md</span>
-                    <span className="dropdown-item-desc">保留标题</span>
+                    <span className="dropdown-item-desc">Markdown</span>
                   </button>
                   <button
                     type="button"
                     role="menuitem"
                     data-testid="export-download-txt"
                     className="dropdown-item-btn"
-                    onClick={() => handleDownloadFile("txt")}
+                    onClick={() => handleDownloadTextFile("txt")}
                   >
                     <span>下载双语 .txt</span>
                     <span className="dropdown-item-desc">UTF-8</span>
@@ -1687,6 +2152,44 @@ export function BilingualEditorApp({
             </div>
           </div>
         </nav>
+
+        {isSearchOpen && (
+          <div className="search-filter-strip" data-testid="search-filter-strip">
+            <div className="search-input-wrap">
+              <input
+                id="search-pairs-input"
+                data-testid="search-pairs-input"
+                type="search"
+                className="search-input-compact"
+                placeholder="输入英文或中文关键词实时筛选句对…"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+            </div>
+            <div className="filter-pills-group">
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "5px",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  data-testid="only-issues-checkbox"
+                  checked={onlyIssuesFilter}
+                  onChange={(e) => setOnlyIssuesFilter(e.target.checked)}
+                  style={{ accentColor: "var(--accent-primary)" }}
+                />
+                <span>仅看冲突 / 失败 / 错字句</span>
+              </label>
+              <span>
+                显示 {blockWithIndices.visibleCount} / {docStats.pairCount} 句
+              </span>
+            </div>
+          </div>
+        )}
 
         {batchProgress.running && batchProgress.total > 0 && (
           <div
@@ -1730,7 +2233,7 @@ export function BilingualEditorApp({
           </div>
 
           <div className="document-body" data-testid="document-body">
-            {blockWithIndices.map(({ block, items }) => (
+            {blockWithIndices.blocks.map(({ block, items }) => (
               <section
                 key={block.id}
                 id={`block-${block.id}`}
@@ -1738,63 +2241,71 @@ export function BilingualEditorApp({
                 data-block-type={block.type}
                 className="paragraph-block"
               >
-                {items.map(({ pair, index }) => {
-                  const isHovered = state.hoveredPairId === pair.id;
-                  const isActive =
-                    editingCell?.pairId === pair.id ||
-                    state.rewriteProposal?.pairId === pair.id ||
-                    (openTypoId !== null &&
-                      state.typoIssues.some(
-                        (i) => i.id === openTypoId && i.pairId === pair.id
-                      ));
+                {items.map(
+                  ({ pair, index, hasNextInBlock, isSearchHidden }) => {
+                    const isHovered = state.hoveredPairId === pair.id;
+                    const isActive =
+                      editingCell?.pairId === pair.id ||
+                      state.rewriteProposal?.pairId === pair.id ||
+                      (openTypoId !== null &&
+                        state.typoIssues.some(
+                          (i) => i.id === openTypoId && i.pairId === pair.id
+                        ));
 
-                  const focusedLang =
-                    editingCell?.pairId === pair.id ? editingCell.lang : null;
+                    const focusedLang =
+                      editingCell?.pairId === pair.id ? editingCell.lang : null;
 
-                  const rowRewriteProposal =
-                    state.rewriteProposal?.pairId === pair.id
-                      ? state.rewriteProposal
-                      : null;
+                    const rowRewriteProposal =
+                      state.rewriteProposal?.pairId === pair.id
+                        ? state.rewriteProposal
+                        : null;
 
-                  return (
-                    <SentencePairRow
-                      key={pair.id}
-                      pair={pair}
-                      sentenceIndex={index}
-                      isHovered={isHovered}
-                      isActive={isActive}
-                      focusedLang={focusedLang}
-                      batchCompletedCount={batchProgress.completed}
-                      batchTotalCount={batchProgress.total}
-                      enTypoIssues={
-                        typoIssuesByCell.get(`${pair.id}:en`) ?? []
-                      }
-                      zhTypoIssues={
-                        typoIssuesByCell.get(`${pair.id}:zh`) ?? []
-                      }
-                      openTypoId={openTypoId}
-                      rewriteProposal={rowRewriteProposal}
-                      onOpenTypo={setOpenTypoId}
-                      onApplyTypo={handleApplyTypo}
-                      onIgnoreTypo={handleIgnoreTypo}
-                      onHoverEnter={handleHoverEnter}
-                      onHoverLeave={handleHoverLeave}
-                      onFocusCell={handleFocusCell}
-                      onBlurCell={handleBlurCell}
-                      onEditText={handleEditText}
-                      onCompositionStartCell={handleCompositionStartCell}
-                      onCompositionEndCell={handleCompositionEndCell}
-                      onRetryPair={handleRetryPair}
-                      onResolveConflict={handleResolveConflict}
-                      onRequestRewriteStyle={(pId, l, st) => {
-                        void requestRewriteForTarget(pId, l, st);
-                      }}
-                      onAdoptRewrite={handleAdoptRewrite}
-                      onCancelRewrite={handleCancelRewrite}
-                      onCopySentence={handleCopySingleSentence}
-                    />
-                  );
-                })}
+                    return (
+                      <SentencePairRow
+                        key={pair.id}
+                        pair={pair}
+                        sentenceIndex={index}
+                        hasNextInBlock={hasNextInBlock}
+                        canDeletePair={docStats.pairCount > 1}
+                        isSearchHidden={isSearchHidden}
+                        isHovered={isHovered}
+                        isActive={isActive}
+                        focusedLang={focusedLang}
+                        batchCompletedCount={batchProgress.completed}
+                        batchTotalCount={batchProgress.total}
+                        enTypoIssues={
+                          typoIssuesByCell.get(`${pair.id}:en`) ?? []
+                        }
+                        zhTypoIssues={
+                          typoIssuesByCell.get(`${pair.id}:zh`) ?? []
+                        }
+                        openTypoId={openTypoId}
+                        rewriteProposal={rowRewriteProposal}
+                        onOpenTypo={setOpenTypoId}
+                        onApplyTypo={handleApplyTypo}
+                        onIgnoreTypo={handleIgnoreTypo}
+                        onHoverEnter={handleHoverEnter}
+                        onHoverLeave={handleHoverLeave}
+                        onFocusCell={handleFocusCell}
+                        onBlurCell={handleBlurCell}
+                        onEditText={handleEditText}
+                        onCompositionStartCell={handleCompositionStartCell}
+                        onCompositionEndCell={handleCompositionEndCell}
+                        onRetryPair={handleRetryPair}
+                        onResolveConflict={handleResolveConflict}
+                        onRequestRewriteStyle={(pId, l, st) => {
+                          void requestRewriteForTarget(pId, l, st);
+                        }}
+                        onAdoptRewrite={handleAdoptRewrite}
+                        onCancelRewrite={handleCancelRewrite}
+                        onCopySentence={handleCopySingleSentence}
+                        onInsertPairAfter={handleInsertPairAfter}
+                        onMergeWithNext={handleMergeWithNext}
+                        onDeletePair={handleDeletePair}
+                      />
+                    );
+                  }
+                )}
               </section>
             ))}
           </div>
@@ -1806,6 +2317,12 @@ export function BilingualEditorApp({
               <span>中文 {docStats.zhCharCount} 字</span>
               <span>·</span>
               <span>对齐句对 {docStats.pairCount} 组</span>
+              {activeGlossaryCount > 0 && (
+                <>
+                  <span>·</span>
+                  <span>锁定术语 {activeGlossaryCount} 条</span>
+                </>
+              )}
             </div>
             <div className="footer-tips">
               <span>支持拖拽 .docx / .txt 到页面任意位置导入</span>
@@ -1817,6 +2334,16 @@ export function BilingualEditorApp({
           </footer>
         </article>
       </main>
+
+      <ApiSettingsModal
+        key={isSettingsModalOpen ? "open" : "closed"}
+        isOpen={isSettingsModalOpen}
+        initialSettings={clientSettings}
+        serverHasDefaultKey={serverApiStatus === "configured"}
+        onClose={() => setIsSettingsModalOpen(false)}
+        onSave={handleSaveClientSettings}
+        onClearKey={handleClearByokKey}
+      />
 
       {toastMessage && (
         <div

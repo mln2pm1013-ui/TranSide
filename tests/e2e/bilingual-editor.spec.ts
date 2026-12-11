@@ -672,11 +672,132 @@ test.describe("TranSide 英中双向对照翻译编辑器 E2E 验证", () => {
     await page.getByTestId("restore-sample-btn").click();
     await expect(page.getByTestId("sample-doc-badge")).toHaveText("双语示例文档");
 
-    // Export dropdown opens cleanly with all 4 export options
+    // Export dropdown opens cleanly with all export options
     await page.getByTestId("export-menu-btn").click();
+    await expect(page.getByTestId("export-download-bilingual-docx")).toBeVisible();
+    await expect(page.getByTestId("export-download-zh-docx")).toBeVisible();
     await expect(page.getByTestId("export-copy-zh")).toBeVisible();
     await expect(page.getByTestId("export-copy-bilingual")).toBeVisible();
     await expect(page.getByTestId("export-download-md")).toBeVisible();
     await expect(page.getByTestId("export-download-txt")).toBeVisible();
+  });
+
+  test("8. 第二版功能验证：客定 API (BYOK) 密钥连接测试与请求头透传、专业术语表锁定、全文搜索筛选、句对插入/合并与双语 .docx 导出", async ({
+    page,
+  }) => {
+    let capturedHeaders: Record<string, string> = {};
+    let capturedPayload: Record<string, unknown> = {};
+
+    await page.route("**/api/verify-key", async (route) => {
+      const headers = route.request().headers();
+      if (headers["x-user-gemini-key"] === "AIzaSy-UserCustomKey-Test") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            ok: true,
+            model: headers["x-user-gemini-model"] || "gemini-2.5-flash",
+          }),
+        });
+      } else {
+        await route.fulfill({
+          status: 401,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "密钥无效" }),
+        });
+      }
+    });
+
+    await page.route("**/api/translate", async (route) => {
+      capturedHeaders = route.request().headers();
+      capturedPayload = route.request().postDataJSON() as Record<
+        string,
+        unknown
+      >;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          translation: "已按客定密钥与标定日志术语完成翻译。",
+        }),
+      });
+    });
+
+    await page.goto("/");
+
+    // 1) Configure BYOK custom API key, domain preset, and custom instruction
+    await page.getByTestId("api-settings-btn").click();
+    await expect(page.getByTestId("api-settings-modal")).toBeVisible();
+    await page
+      .getByTestId("byok-api-key-input")
+      .fill("AIzaSy-UserCustomKey-Test");
+    await page.getByTestId("domain-preset-academic").click();
+    await page
+      .getByTestId("custom-instruction-input")
+      .fill("人名保留原文不音译");
+
+    await page.getByTestId("verify-byok-btn").click();
+    await expect(page.getByTestId("verify-key-feedback")).toContainText(
+      "连接成功"
+    );
+    await page.getByTestId("save-byok-btn").click();
+
+    // Missing-key banner automatically hides when BYOK key is active!
+    await expect(page.getByTestId("api-config-banner")).toHaveCount(0);
+    await expect(page.getByTestId("api-settings-btn")).toContainText(
+      "客定 API (已启用)"
+    );
+
+    // 2) Add locked terminology in Glossary Drawer
+    await page.getByTestId("glossary-btn").click();
+    await page.getByTestId("glossary-en-input").fill("calibration log");
+    await page.getByTestId("glossary-zh-input").fill("标定日志");
+    await page.getByTestId("glossary-add-btn").click();
+    await expect(page.getByTestId("glossary-tags-list")).toContainText(
+      "calibration log"
+    );
+
+    // Trigger a translation and verify BYOK header + glossary + academic domain preset are sent!
+    const targetEn = page.getByTestId("input-sample-b2-s1-en");
+    await targetEn.fill("Dr. Vance inspected the calibration log.");
+    await expect(page.getByTestId("input-sample-b2-s1-zh")).toHaveValue(
+      "已按客定密钥与标定日志术语完成翻译。"
+    );
+    expect(capturedHeaders["x-user-gemini-key"]).toBe(
+      "AIzaSy-UserCustomKey-Test"
+    );
+    expect(capturedPayload.domainPreset).toBe("academic");
+    expect(capturedPayload.customInstruction).toBe("人名保留原文不音译");
+    expect(capturedPayload.glossary).toEqual([
+      { en: "calibration log", zh: "标定日志" },
+    ]);
+
+    // 3) Live bilingual search filter
+    await page.getByTestId("toggle-search-btn").click();
+    await page.getByTestId("search-pairs-input").fill("Every detail");
+    await expect(page.getByTestId("search-filter-strip")).toContainText(
+      "显示 2 / 7 句"
+    );
+    await page.getByTestId("toggle-search-btn").click();
+
+    // 4) Structural editing: Merge sample-b4-s1 with sample-b4-s2 (7 pairs -> 6 pairs), then insert (+插句 -> 7 pairs)
+    await page.getByTestId("input-sample-b4-s1-en").click();
+    await page.getByTestId("merge-next-sample-b4-s1-en").click();
+    await expect(page.getByTestId("manuscript-footer")).toContainText(
+      "对齐句对 6 组"
+    );
+
+    await page.getByTestId("input-sample-b4-s1-en").click();
+    await page.getByTestId("insert-after-sample-b4-s1-en").click();
+    await expect(page.getByTestId("manuscript-footer")).toContainText(
+      "对齐句对 7 组"
+    );
+
+    // 5) Export bilingual Word .docx download
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByTestId("export-menu-btn").click();
+    await page.getByTestId("export-download-bilingual-docx").click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toContain("双语对照.docx");
   });
 });

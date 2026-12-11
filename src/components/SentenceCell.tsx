@@ -9,6 +9,8 @@ export interface SentenceCellProps {
   text: string;
   placeholder?: string;
   isFocusedCell: boolean;
+  hasNextInBlock: boolean;
+  canDeletePair: boolean;
   typoIssues: TypoIssue[];
   openTypoId: string | null;
   onOpenTypo: (issueId: string | null) => void;
@@ -31,6 +33,9 @@ export interface SentenceCellProps {
   ) => void;
   onQuickRewrite: (pairId: string, lang: Language, style: RewriteStyle) => void;
   onCopySentence: (text: string, lang: Language) => void;
+  onInsertPairAfter: (pairId: string) => void;
+  onMergeWithNext: (pairId: string) => void;
+  onDeletePair: (pairId: string) => void;
 }
 
 interface TextSegment {
@@ -94,6 +99,8 @@ export function SentenceCell({
   text,
   placeholder,
   isFocusedCell,
+  hasNextInBlock,
+  canDeletePair,
   typoIssues,
   openTypoId,
   onOpenTypo,
@@ -107,6 +114,9 @@ export function SentenceCell({
   onCompositionEndCell,
   onQuickRewrite,
   onCopySentence,
+  onInsertPairAfter,
+  onMergeWithNext,
+  onDeletePair,
 }: SentenceCellProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isComposingRef = useRef(false);
@@ -152,6 +162,8 @@ export function SentenceCell({
   const cellClassName = `sentence-cell ${
     lang === "en" ? "sentence-cell-en" : "sentence-cell-zh"
   }`;
+
+  const hasText = text.trim().length > 0;
 
   return (
     <div
@@ -271,48 +283,86 @@ export function SentenceCell({
         </div>
       )}
 
-      {isFocusedCell && text.trim().length > 0 && !showProofreadOverlay && (
+      {isFocusedCell && !showProofreadOverlay && (
         <div
           className="cell-quick-bar"
           aria-label="当前句快捷操作"
           onClick={(e) => e.stopPropagation()}
         >
+          {hasText && (
+            <>
+              <button
+                type="button"
+                className="cell-chip-btn"
+                title="就地生成更自然的改写对比"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => onQuickRewrite(pairId, lang, "natural")}
+              >
+                更自然
+              </button>
+              <button
+                type="button"
+                className="cell-chip-btn"
+                title="就地生成更简洁的改写对比"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => onQuickRewrite(pairId, lang, "concise")}
+              >
+                更简洁
+              </button>
+              <button
+                type="button"
+                className="cell-chip-btn"
+                title="就地生成更正式的改写对比"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => onQuickRewrite(pairId, lang, "formal")}
+              >
+                更正式
+              </button>
+              <button
+                type="button"
+                className="cell-chip-btn"
+                title="复制当前单句"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => onCopySentence(text, lang)}
+              >
+                复制
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="cell-chip-btn"
-            title="就地生成更自然的改写对比"
+            data-testid={`insert-after-${pairId}-${lang}`}
+            title="在当前句下方插入新句对"
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => onQuickRewrite(pairId, lang, "natural")}
+            onClick={() => onInsertPairAfter(pairId)}
           >
-            更自然
+            +插句
           </button>
-          <button
-            type="button"
-            className="cell-chip-btn"
-            title="就地生成更简洁的改写对比"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => onQuickRewrite(pairId, lang, "concise")}
-          >
-            更简洁
-          </button>
-          <button
-            type="button"
-            className="cell-chip-btn"
-            title="就地生成更正式的改写对比"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => onQuickRewrite(pairId, lang, "formal")}
-          >
-            更正式
-          </button>
-          <button
-            type="button"
-            className="cell-chip-btn"
-            title="复制当前单句"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => onCopySentence(text, lang)}
-          >
-            复制
-          </button>
+          {hasNextInBlock && (
+            <button
+              type="button"
+              className="cell-chip-btn"
+              data-testid={`merge-next-${pairId}-${lang}`}
+              title="将当前句对与同段下一句对合并"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onMergeWithNext(pairId)}
+            >
+              合并下句
+            </button>
+          )}
+          {canDeletePair && !hasText && (
+            <button
+              type="button"
+              className="cell-chip-btn"
+              data-testid={`delete-pair-${pairId}-${lang}`}
+              title="删除此空句对"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onDeletePair(pairId)}
+            >
+              删除
+            </button>
+          )}
         </div>
       )}
 

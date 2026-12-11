@@ -12,6 +12,46 @@ export const REWRITE_STYLE_LABELS: Record<RewriteStyle, string> = {
   formal: "更正式",
 };
 
+export type DomainPreset =
+  | "general"
+  | "academic"
+  | "technical"
+  | "business"
+  | "literary";
+
+export const DOMAIN_PRESET_LABELS: Record<DomainPreset, string> = {
+  general: "通用标准",
+  academic: "学术论文",
+  technical: "技术文档",
+  business: "商务法务",
+  literary: "人文出版",
+};
+
+export interface GlossaryEntry {
+  id: string;
+  en: string;
+  zh: string;
+  enabled: boolean;
+}
+
+export interface GlossaryTermPair {
+  en: string;
+  zh: string;
+}
+
+export interface CustomClientSettings {
+  /** User-supplied Gemini API key (BYOK); empty string means use server env if available */
+  apiKey: string;
+  /** User-selected Gemini model ID */
+  model: string;
+  /** Default false: keep key in memory only; true: persist in user's own browser localStorage */
+  rememberInBrowser: boolean;
+  /** Domain tone preset for tailored translation & rewriting */
+  domainPreset: DomainPreset;
+  /** Optional free-text translation rule (e.g. "保留英文人名不音译") */
+  customInstruction: string;
+}
+
 export type PairTranslationStatus =
   | "idle"
   | "queued"

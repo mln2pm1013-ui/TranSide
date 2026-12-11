@@ -1,4 +1,10 @@
-import type { Language, RewriteStyle, TypoIssue } from "./types";
+import type {
+  DomainPreset,
+  GlossaryTermPair,
+  Language,
+  RewriteStyle,
+  TypoIssue,
+} from "./types";
 
 export class GeminiServiceError extends Error {
   readonly code: "MISSING_API_KEY" | "BAD_REQUEST" | "UPSTREAM_ERROR";
@@ -17,7 +23,7 @@ export class GeminiServiceError extends Error {
 }
 
 export const MISSING_KEY_USER_MESSAGE =
-  "未检测到服务端 GEMINI_API_KEY。请在项目根目录创建 .env.local 并配置 GEMINI_API_KEY 后重启服务。";
+  "未检测到可用的 Gemini API 密钥。你可以点击右上角「客定 API」填入自己的免费 Gemini API Key，或在服务端配置 GEMINI_API_KEY。";
 
 export function getServerGeminiConfig(): {
   configured: boolean;
@@ -28,12 +34,115 @@ export function getServerGeminiConfig(): {
     throw new Error("geminiServer must never be invoked on the client");
   }
   const apiKey = (process.env.GEMINI_API_KEY ?? "").trim();
-  const model = (process.env.GEMINI_MODEL ?? "gemini-2.5-flash").trim() || "gemini-2.5-flash";
+  const model =
+    (process.env.GEMINI_MODEL ?? "gemini-2.5-flash").trim() ||
+    "gemini-2.5-flash";
   return {
     configured: apiKey.length > 0,
     apiKey,
     model,
   };
+}
+
+/**
+ * Resolves per-request BYOK header credentials first, falling back to server environment variables.
+ * Never logs or persists user-provided keys.
+ */
+export function resolveRequestGeminiCredentials(request: Request): {
+  apiKey: string;
+  model: string;
+} {
+  const serverCfg = getServerGeminiConfig();
+  const headerKey = (request.headers.get("x-user-gemini-key") ?? "").trim();
+  const headerModel = (request.headers.get("x-user-gemini-model") ?? "").trim();
+
+  const safeModel =
+    headerModel && /^[A-Za-z0-9._-]{3,80}$/.test(headerModel)
+      ? headerModel
+      : serverCfg.model;
+
+  return {
+    apiKey: headerKey || serverCfg.apiKey,
+    model: safeModel,
+  };
+}
+
+const DOMAIN_GUIDANCE: Record<DomainPreset, string> = {
+  general: "准确、自然、流畅的标准书面语体。",
+  academic: "严谨、客观、规范的学术论文语体，遵循学科通用术语规范。",
+  technical: "清晰、精准、无歧义的工程与技术文档语体，保持参数与指令准确。",
+  business: "专业、得体、措辞严密的商务与法务书面语体。",
+  literary: "富有表现力、节奏自然、兼顾神韵与可读性的人文出版语体。",
+};
+
+export function sanitizeGlossaryList(raw: unknown): GlossaryTermPair[] {
+  if (!Array.isArray(raw)) return [];
+  const cleaned: GlossaryTermPair[] = [];
+  for (const item of raw.slice(0, 60)) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const en = typeof rec.en === "string" ? rec.en.trim() : "";
+    const zh = typeof rec.zh === "string" ? rec.zh.trim() : "";
+    if (en && zh && en.length <= 120 && zh.length <= 120) {
+      cleaned.push({ en, zh });
+    }
+  }
+  return cleaned;
+}
+
+export function sanitizeDomainPreset(raw: unknown): DomainPreset {
+  if (
+    raw === "general" ||
+    raw === "academic" ||
+    raw === "technical" ||
+    raw === "business" ||
+    raw === "literary"
+  ) {
+    return raw;
+  }
+  return "general";
+}
+
+export function sanitizeCustomInstruction(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim().slice(0, 300);
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function buildCustomizationLines(options: {
+  glossary?: GlossaryTermPair[];
+  domainPreset?: DomainPreset;
+  customInstruction?: string;
+  sourceText: string;
+  sourceLang: Language;
+}): string[] {
+  const lines: string[] = [];
+  if (options.domainPreset && options.domainPreset !== "general") {
+    lines.push(`领域文风定位：${DOMAIN_GUIDANCE[options.domainPreset]}`);
+  }
+  if (options.customInstruction?.trim()) {
+    lines.push(`用户客定翻译要求：${options.customInstruction.trim()}`);
+  }
+  if (options.glossary && options.glossary.length > 0) {
+    const lowerSource = options.sourceText.toLowerCase();
+    // Prioritize glossary entries appearing in sourceText, or include up to 25 active terms
+    const relevant = options.glossary.filter((g) =>
+      options.sourceLang === "en"
+        ? lowerSource.includes(g.en.toLowerCase())
+        : options.sourceText.includes(g.zh)
+    );
+    const activeTerms =
+      relevant.length > 0 ? relevant : options.glossary.slice(0, 25);
+    if (activeTerms.length > 0) {
+      const formatted = activeTerms
+        .map((g) => `${g.en} = ${g.zh}`)
+        .join("；");
+      lines.push(
+        `强制术语表约束（若原句出现对应词汇，必须严格采用指定译法）：${formatted}`
+      );
+    }
+  }
+  return lines;
 }
 
 interface GeminiGenerateOptions {
@@ -51,7 +160,6 @@ function extractJsonObject(rawText: string): unknown {
   try {
     return JSON.parse(trimmed);
   } catch {
-    // Strip optional ```json ... ``` fences if present
     const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
     if (fenced) {
       return JSON.parse(fenced[1].trim());
@@ -65,7 +173,7 @@ async function callGeminiStructured<T>(
 ): Promise<T> {
   const serverCfg = getServerGeminiConfig();
   const apiKey = (options.apiKey ?? serverCfg.apiKey).trim();
-  const model = options.model ?? serverCfg.model;
+  const model = (options.model ?? serverCfg.model).trim() || "gemini-2.5-flash";
 
   if (!apiKey) {
     throw new GeminiServiceError(
@@ -123,11 +231,15 @@ async function callGeminiStructured<T>(
       // ignore body parse failure
     }
     const friendly =
-      response.status === 401 || response.status === 403
-        ? "GEMINI_API_KEY 无效或无访问权限，请检查服务端环境变量配置。"
-        : response.status === 429
-          ? "Gemini API 请求频率超限（429），请稍后点击重试。"
-          : `Gemini 服务返回错误（HTTP ${response.status}）${detail ? `：${detail}` : ""}`;
+      response.status === 400 && detail.toLowerCase().includes("api key")
+        ? "所填 Gemini API Key 格式或权限无效，请在「客定 API」中核对密钥。"
+        : response.status === 401 || response.status === 403
+          ? "Gemini API 密钥无效或无访问权限，请检查「客定 API」或服务端配置。"
+          : response.status === 404
+            ? `未找到模型 "${model}"，请在「客定 API」中切换为 gemini-2.5-flash 等可用模型。`
+            : response.status === 429
+              ? "Gemini API 请求频率触达限额（429），请稍等片刻后点击重试。"
+              : `Gemini 服务返回错误（HTTP ${response.status}）${detail ? `：${detail}` : ""}`;
     throw new GeminiServiceError("UPSTREAM_ERROR", friendly, 502);
   }
 
@@ -162,6 +274,40 @@ async function callGeminiStructured<T>(
   }
 }
 
+export async function verifyGeminiConnection(input: {
+  apiKey: string;
+  model?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{ ok: true; model: string }> {
+  const key = input.apiKey.trim();
+  const model = (input.model ?? "gemini-2.5-flash").trim() || "gemini-2.5-flash";
+  if (!key) {
+    throw new GeminiServiceError(
+      "MISSING_API_KEY",
+      "请先输入你的 Gemini API Key 再测试连接。",
+      400
+    );
+  }
+
+  await callGeminiStructured<{ status: string }>({
+    systemInstruction: "Return JSON {\"status\":\"ok\"}.",
+    userPrompt: "ping",
+    temperature: 0,
+    responseSchema: {
+      type: "OBJECT",
+      properties: {
+        status: { type: "STRING" },
+      },
+      required: ["status"],
+    },
+    apiKey: key,
+    model,
+    fetchImpl: input.fetchImpl,
+  });
+
+  return { ok: true, model };
+}
+
 export interface TranslateSentenceInput {
   text: string;
   sourceLang: Language;
@@ -169,8 +315,12 @@ export interface TranslateSentenceInput {
   contextBefore?: string;
   contextAfter?: string;
   isHeading?: boolean;
+  glossary?: GlossaryTermPair[];
+  domainPreset?: DomainPreset;
+  customInstruction?: string;
   fetchImpl?: typeof fetch;
   apiKey?: string;
+  model?: string;
 }
 
 export async function translateSentenceWithGemini(
@@ -193,6 +343,14 @@ export async function translateSentenceWithGemini(
       ? "地道、准确的简体中文（Simplified Chinese）"
       : "natural, accurate, idiomatic English";
 
+  const customLines = buildCustomizationLines({
+    glossary: input.glossary,
+    domainPreset: input.domainPreset,
+    customInstruction: input.customInstruction,
+    sourceText,
+    sourceLang: input.sourceLang,
+  });
+
   const systemInstruction = [
     "你是一位专业的英中双向学术与出版级翻译专家。",
     `请将用户提供的单句（或标题）精准翻译为${targetDesc}。`,
@@ -202,6 +360,7 @@ export async function translateSentenceWithGemini(
     input.isHeading
       ? "3. 当前文本是章节标题，请采用简洁规范的标题体裁，结尾不加多余句号。"
       : "3. 保持完整单句语义和恰当标点。",
+    ...customLines,
   ].join("\n");
 
   const contextLines: string[] = [];
@@ -234,6 +393,7 @@ export async function translateSentenceWithGemini(
     },
     fetchImpl: input.fetchImpl,
     apiKey: input.apiKey,
+    model: input.model,
   });
 
   const translated = (result.translation ?? "").trim();
@@ -252,8 +412,12 @@ export interface RewriteSentenceInput {
   lang: Language;
   style: RewriteStyle;
   context?: string;
+  glossary?: GlossaryTermPair[];
+  domainPreset?: DomainPreset;
+  customInstruction?: string;
   fetchImpl?: typeof fetch;
   apiKey?: string;
+  model?: string;
 }
 
 const STYLE_INSTRUCTIONS: Record<
@@ -282,6 +446,14 @@ export async function rewriteSentenceWithGemini(
     throw new GeminiServiceError("BAD_REQUEST", "待改写句子不能为空。", 400);
   }
 
+  const customLines = buildCustomizationLines({
+    glossary: input.glossary,
+    domainPreset: input.domainPreset,
+    customInstruction: input.customInstruction,
+    sourceText,
+    sourceLang: input.lang,
+  });
+
   const styleGuide = STYLE_INSTRUCTIONS[input.style];
   const systemInstruction =
     input.lang === "zh"
@@ -289,11 +461,13 @@ export async function rewriteSentenceWithGemini(
           "你是一位资深中文编辑。请在不改变原意的前提下，用【简体中文】改写给定句子。",
           `改写风格要求：${styleGuide.zh}。`,
           "铁律：必须完整保留原意，且严格保留原句中的所有数字、人名、地名与专业术语。只输出改写后的单句简体中文，不得切换成英文。",
+          ...customLines,
         ].join("\n")
       : [
           "You are a senior English editor. Rewrite the provided sentence IN ENGLISH only.",
           `Target style: ${styleGuide.en}.`,
           "Strict rules: Preserve the exact original meaning, and strictly keep all numbers, person names, proper nouns, and technical terms intact. Output only the rewritten English sentence.",
+          ...customLines,
         ].join("\n");
 
   const userPrompt = [
@@ -319,6 +493,7 @@ export async function rewriteSentenceWithGemini(
     },
     fetchImpl: input.fetchImpl,
     apiKey: input.apiKey,
+    model: input.model,
   });
 
   const rewritten = (result.rewritten ?? "").trim();
@@ -346,10 +521,6 @@ interface RawGeminiTypoItem {
   reason: string;
 }
 
-/**
- * Resolves raw typo items returned by Gemini against exact sentence snapshots,
- * computing character offsets [startOffset, endOffset] and discarding any invalid items.
- */
 export function resolveTypoIssues(
   pairs: TypoCheckPairInput[],
   rawItems: RawGeminiTypoItem[]
@@ -359,7 +530,6 @@ export function resolveTypoIssues(
     pairLookup.set(p.pairId, p);
   }
 
-  // Track occupied spans per `${pairId}:${lang}` so multiple occurrences don't collide
   const usedSpans = new Map<string, Array<[number, number]>>();
   const resolved: TypoIssue[] = [];
   let seq = 0;
@@ -385,9 +555,7 @@ export function resolveTypoIssues(
       const idx = sentence.indexOf(original, searchFrom);
       if (idx === -1) break;
       const end = idx + original.length;
-      const overlaps = occupied.some(
-        ([s, e]) => idx < e && end > s
-      );
+      const overlaps = occupied.some(([s, e]) => idx < e && end > s);
       if (!overlaps) {
         foundStart = idx;
         break;
@@ -423,6 +591,7 @@ export async function checkTyposWithGemini(input: {
   items: TypoCheckPairInput[];
   fetchImpl?: typeof fetch;
   apiKey?: string;
+  model?: string;
 }): Promise<TypoIssue[]> {
   const nonEmptyItems = input.items.filter(
     (item) => item.en.trim().length > 0 || item.zh.trim().length > 0
@@ -476,6 +645,7 @@ export async function checkTyposWithGemini(input: {
     },
     fetchImpl: input.fetchImpl,
     apiKey: input.apiKey,
+    model: input.model,
   });
 
   return resolveTypoIssues(nonEmptyItems, result.issues ?? []);
