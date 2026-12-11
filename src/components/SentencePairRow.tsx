@@ -16,8 +16,10 @@ const REWRITE_STYLES: RewriteStyle[] = ["natural", "concise", "formal"];
 
 export interface SentencePairRowProps {
   pair: ExtendedSentencePair;
+  sentenceIndex: number;
   isHovered: boolean;
   isActive: boolean;
+  focusedLang: Language | null;
   batchCompletedCount: number;
   batchTotalCount: number;
   enTypoIssues: TypoIssue[];
@@ -55,12 +57,15 @@ export interface SentencePairRowProps {
   ) => void;
   onAdoptRewrite: () => void;
   onCancelRewrite: () => void;
+  onCopySentence: (text: string, lang: Language) => void;
 }
 
 export function SentencePairRow({
   pair,
+  sentenceIndex,
   isHovered,
   isActive,
+  focusedLang,
   batchCompletedCount,
   batchTotalCount,
   enTypoIssues,
@@ -82,6 +87,7 @@ export function SentencePairRow({
   onRequestRewriteStyle,
   onAdoptRewrite,
   onCancelRewrite,
+  onCopySentence,
 }: SentencePairRowProps) {
   const isConflict = pair.status === "conflict";
   const zhPlaceholder =
@@ -92,6 +98,9 @@ export function SentencePairRow({
       : pair.status === "translating" && !pair.zh
         ? "正在生成译文…"
         : "点击输入中文译文…";
+
+  const formattedIndex =
+    sentenceIndex < 10 ? `0${sentenceIndex}` : `${sentenceIndex}`;
 
   return (
     <div
@@ -104,10 +113,15 @@ export function SentencePairRow({
       className="sentence-pair-row"
       onMouseLeave={() => onHoverLeave(pair.id)}
     >
+      <span className="pair-index-gutter" aria-hidden="true">
+        {formattedIndex}
+      </span>
+
       <SentenceCell
         pairId={pair.id}
         lang="en"
         text={pair.en}
+        isFocusedCell={focusedLang === "en"}
         typoIssues={enTypoIssues}
         openTypoId={openTypoId}
         onOpenTypo={onOpenTypo}
@@ -119,6 +133,8 @@ export function SentencePairRow({
         onEditText={onEditText}
         onCompositionStartCell={onCompositionStartCell}
         onCompositionEndCell={onCompositionEndCell}
+        onQuickRewrite={onRequestRewriteStyle}
+        onCopySentence={onCopySentence}
       />
 
       <SentenceCell
@@ -126,6 +142,7 @@ export function SentencePairRow({
         lang="zh"
         text={pair.zh}
         placeholder={zhPlaceholder}
+        isFocusedCell={focusedLang === "zh"}
         typoIssues={zhTypoIssues}
         openTypoId={openTypoId}
         onOpenTypo={onOpenTypo}
@@ -137,6 +154,8 @@ export function SentencePairRow({
         onEditText={onEditText}
         onCompositionStartCell={onCompositionStartCell}
         onCompositionEndCell={onCompositionEndCell}
+        onQuickRewrite={onRequestRewriteStyle}
+        onCopySentence={onCopySentence}
       />
 
       {pair.status !== "idle" && (
@@ -173,6 +192,7 @@ export function SentencePairRow({
                 id={`retry-btn-${pair.id}`}
                 data-testid={`retry-btn-${pair.id}`}
                 className="btn btn-xs"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => onRetryPair(pair.id)}
               >
                 重试
@@ -191,6 +211,7 @@ export function SentencePairRow({
                   id={`resolve-en-${pair.id}`}
                   data-testid={`resolve-en-${pair.id}`}
                   className="btn btn-xs"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => onResolveConflict(pair.id, "en-to-zh")}
                 >
                   以英文为准重译
@@ -200,6 +221,7 @@ export function SentencePairRow({
                   id={`resolve-zh-${pair.id}`}
                   data-testid={`resolve-zh-${pair.id}`}
                   className="btn btn-xs"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => onResolveConflict(pair.id, "zh-to-en")}
                 >
                   以中文为准重译
@@ -222,7 +244,11 @@ export function SentencePairRow({
                 {rewriteProposal.lang === "en" ? "英文改写对比" : "中文改写对比"}
               </span>
             </span>
-            <div className="rewrite-style-pills" role="group" aria-label="切换改写风格">
+            <div
+              className="rewrite-style-pills"
+              role="group"
+              aria-label="切换改写风格"
+            >
               {REWRITE_STYLES.map((st) => (
                 <button
                   key={st}

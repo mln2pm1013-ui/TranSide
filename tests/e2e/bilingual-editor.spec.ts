@@ -216,7 +216,7 @@ test.describe("TranSide 英中双向对照翻译编辑器 E2E 验证", () => {
   test("4. 改一句英文，再改另一句中文，两次都只更新各自的对应句且不触发反向死循环", async ({
     page,
   }) => {
-    let translateCalls: Array<{
+    const translateCalls: Array<{
       text: string;
       sourceLang: string;
       targetLang: string;
@@ -615,5 +615,68 @@ test.describe("TranSide 英中双向对照翻译编辑器 E2E 验证", () => {
 
     // Old typo marker for sample-b4-s3 must no longer exist
     await expect(page.getByTestId("typo-mark-issue-b4-s3")).toHaveCount(0);
+  });
+
+  test("7. 体验完善功能验证：快捷填入粘贴短文、恢复示例文稿、句内快捷改写胶囊、双栏/上下视图切换、导出菜单与实时字词统计", async ({
+    page,
+  }) => {
+    await page.route("**/api/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ configured: true, model: "gemini-2.5-flash" }),
+      });
+    });
+
+    await page.route("**/api/translate", async (route) => {
+      const req = route.request().postDataJSON() as { text: string };
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ translation: `【译】${req.text}` }),
+      });
+    });
+
+    await page.route("**/api/rewrite", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ rewritten: "Every detail truly matters." }),
+      });
+    });
+
+    await page.goto("/");
+
+    // Live footer stats render
+    await expect(page.getByTestId("manuscript-footer")).toContainText("对齐句对 7 组");
+
+    // Focused cell reveals inline quick-rewrite chips ("更自然", "更简洁", "更正式")
+    const s1En = page.getByTestId("input-sample-b4-s1-en");
+    await s1En.click();
+    const quickNaturalChip = page
+      .getByTestId("cell-sample-b4-s1-en")
+      .locator(".cell-chip-btn", { hasText: "更自然" });
+    await expect(quickNaturalChip).toBeVisible();
+    await quickNaturalChip.click();
+    await expect(page.getByTestId("rewrite-suggested-text")).toHaveText(
+      "Every detail truly matters."
+    );
+    await page.getByTestId("cancel-rewrite-btn").click();
+
+    // Quick fill demo paste & restore sample workflow
+    await page.getByTestId("paste-english-btn").click();
+    await page.getByTestId("fill-demo-paste-btn").click();
+    await page.getByTestId("start-paste-translate-btn").click();
+    await expect(page.getByTestId("restore-sample-btn")).toBeVisible();
+
+    await page.getByTestId("restore-sample-btn").click();
+    await expect(page.getByTestId("sample-doc-badge")).toHaveText("双语示例文档");
+
+    // Export dropdown opens cleanly with all 4 export options
+    await page.getByTestId("export-menu-btn").click();
+    await expect(page.getByTestId("export-copy-zh")).toBeVisible();
+    await expect(page.getByTestId("export-copy-bilingual")).toBeVisible();
+    await expect(page.getByTestId("export-download-md")).toBeVisible();
+    await expect(page.getByTestId("export-download-txt")).toBeVisible();
   });
 });

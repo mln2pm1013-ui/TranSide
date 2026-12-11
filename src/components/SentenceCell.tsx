@@ -1,13 +1,14 @@
 "use client";
 
 import React, { useMemo, useRef, useState } from "react";
-import type { Language, TypoIssue } from "@/lib/types";
+import type { Language, RewriteStyle, TypoIssue } from "@/lib/types";
 
 export interface SentenceCellProps {
   pairId: string;
   lang: Language;
   text: string;
   placeholder?: string;
+  isFocusedCell: boolean;
   typoIssues: TypoIssue[];
   openTypoId: string | null;
   onOpenTypo: (issueId: string | null) => void;
@@ -28,6 +29,8 @@ export interface SentenceCellProps {
     lang: Language,
     committedText: string
   ) => void;
+  onQuickRewrite: (pairId: string, lang: Language, style: RewriteStyle) => void;
+  onCopySentence: (text: string, lang: Language) => void;
 }
 
 interface TextSegment {
@@ -90,6 +93,7 @@ export function SentenceCell({
   lang,
   text,
   placeholder,
+  isFocusedCell,
   typoIssues,
   openTypoId,
   onOpenTypo,
@@ -101,6 +105,8 @@ export function SentenceCell({
   onEditText,
   onCompositionStartCell,
   onCompositionEndCell,
+  onQuickRewrite,
+  onCopySentence,
 }: SentenceCellProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const isComposingRef = useRef(false);
@@ -154,14 +160,21 @@ export function SentenceCell({
       className={cellClassName}
       onMouseEnter={() => onHoverEnter(pairId)}
       onClick={(e) => {
-        if (showProofreadOverlay) {
-          // Clicking anywhere outside a typo token enters inline editing immediately
-          if (!(e.target as HTMLElement).closest(".typo-inline-mark, .typo-popover")) {
-            switchToDirectEdit();
-          }
+        if (
+          (e.target as HTMLElement).closest(
+            ".typo-inline-mark, .typo-popover, .cell-quick-bar"
+          )
+        ) {
           return;
         }
-        if (textareaRef.current && document.activeElement !== textareaRef.current) {
+        if (showProofreadOverlay) {
+          switchToDirectEdit();
+          return;
+        }
+        if (
+          textareaRef.current &&
+          document.activeElement !== textareaRef.current
+        ) {
           textareaRef.current.focus();
         }
       }}
@@ -176,7 +189,9 @@ export function SentenceCell({
           data-testid={`proofread-${pairId}-${lang}`}
           tabIndex={0}
           role="textbox"
-          aria-label={lang === "en" ? "英文句子（含纠错标记）" : "中文句子（含纠错标记）"}
+          aria-label={
+            lang === "en" ? "英文句子（含纠错标记）" : "中文句子（含纠错标记）"
+          }
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === " ") {
               if ((e.target as HTMLElement) === e.currentTarget) {
@@ -211,7 +226,10 @@ export function SentenceCell({
           )}
         </div>
       ) : (
-        <div className="auto-grow-wrap prose-surface" data-replicated-value={text || placeholder || ""}>
+        <div
+          className="auto-grow-wrap prose-surface"
+          data-replicated-value={text || placeholder || ""}
+        >
           <textarea
             ref={textareaRef}
             id={`input-${pairId}-${lang}`}
@@ -250,6 +268,51 @@ export function SentenceCell({
               );
             }}
           />
+        </div>
+      )}
+
+      {isFocusedCell && text.trim().length > 0 && !showProofreadOverlay && (
+        <div
+          className="cell-quick-bar"
+          aria-label="当前句快捷操作"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="cell-chip-btn"
+            title="就地生成更自然的改写对比"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => onQuickRewrite(pairId, lang, "natural")}
+          >
+            更自然
+          </button>
+          <button
+            type="button"
+            className="cell-chip-btn"
+            title="就地生成更简洁的改写对比"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => onQuickRewrite(pairId, lang, "concise")}
+          >
+            更简洁
+          </button>
+          <button
+            type="button"
+            className="cell-chip-btn"
+            title="就地生成更正式的改写对比"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => onQuickRewrite(pairId, lang, "formal")}
+          >
+            更正式
+          </button>
+          <button
+            type="button"
+            className="cell-chip-btn"
+            title="复制当前单句"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => onCopySentence(text, lang)}
+          >
+            复制
+          </button>
         </div>
       )}
 

@@ -15,6 +15,11 @@ import {
   type EditorState,
   type ExtendedBilingualDocument,
 } from "@/lib/editorState";
+import {
+  computeDocumentStats,
+  formatBilingualText,
+  formatChineseOnly,
+} from "@/lib/exportFormatter";
 import { createSampleDocument } from "@/lib/sampleDocument";
 import {
   REWRITE_STYLE_LABELS,
@@ -31,6 +36,11 @@ import { SentencePairRow } from "./SentencePairRow";
 const DEBOUNCE_DELAY_MS = 700;
 const BATCH_CONCURRENCY = 2;
 const TYPO_BATCH_SIZE = 15;
+
+const QUICK_DEMO_PASTE_TEXT = `# Field Calibration Summary
+Dr. Carter recorded 3.14 volts across the optical bridge, e.g. under low-temperature stress. Signal stability exceeded baseline expectations.
+
+Every measurement counts. Careful bilingual review eliminates ambiguity before publication. Every measurement counts.`;
 
 export interface BilingualEditorAppProps {
   initialApiConfigured?: boolean;
@@ -96,6 +106,10 @@ export function BilingualEditorApp({
   const [modelName, setModelName] = useState<string>(initialModelName);
   const apiConfigured = apiStatus === "configured";
 
+  const [isConfigBannerCollapsed, setIsConfigBannerCollapsed] =
+    useState<boolean>(false);
+  const [showSetupSteps, setShowSetupSteps] = useState<boolean>(false);
+
   useEffect(() => {
     if (initialApiConfigured !== undefined) return;
     let active = true;
@@ -113,21 +127,26 @@ export function BilingualEditorApp({
       active = false;
     };
   }, [initialApiConfigured]);
+
   const [missingKeyAlert, setMissingKeyAlert] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [toolbarHint, setToolbarHint] = useState<string | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const [isPasteOpen, setIsPasteOpen] = useState<boolean>(false);
   const [pasteText, setPasteText] = useState<string>("");
+  const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
+  const [layoutMode, setLayoutMode] = useState<"side-by-side" | "stacked">(
+    "side-by-side"
+  );
 
-  // Track both currently focused editing cell (for continuous editing highlight)
-  // and last selected sentence (so toolbar "改写" knows which sentence & language to operate on)
   const [editingCell, setEditingCell] = useState<ActiveSelection | null>(null);
   const [selectedTarget, setSelectedTarget] = useState<ActiveSelection | null>(
     null
   );
 
   const [isRewriteMenuOpen, setIsRewriteMenuOpen] = useState<boolean>(false);
+  const [isExportMenuOpen, setIsExportMenuOpen] = useState<boolean>(false);
   const [openTypoId, setOpenTypoId] = useState<string | null>(null);
 
   const [batchProgress, setBatchProgress] = useState<{
@@ -138,11 +157,25 @@ export function BilingualEditorApp({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const rewriteMenuRef = useRef<HTMLDivElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const dragDepthRef = useRef<number>(0);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const requestCounterRef = useRef<number>(100);
   const batchGenerationRef = useRef<number>(0);
   const debounceTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
     new Map()
   );
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
+    }, 2400);
+  }, []);
 
   const clearPairDebounce = useCallback((pairId: string) => {
     const existing = debounceTimersRef.current.get(pairId);
@@ -162,23 +195,32 @@ export function BilingualEditorApp({
   useEffect(() => {
     return () => {
       clearAllDebounceTimers();
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
   }, [clearAllDebounceTimers]);
 
-  // Close rewrite dropdown on outside click
+  // Close dropdowns on outside click
   useEffect(() => {
-    if (!isRewriteMenuOpen) return;
+    if (!isRewriteMenuOpen && !isExportMenuOpen) return;
     const handleOutside = (e: MouseEvent) => {
       if (
+        isRewriteMenuOpen &&
         rewriteMenuRef.current &&
         !rewriteMenuRef.current.contains(e.target as Node)
       ) {
         setIsRewriteMenuOpen(false);
       }
+      if (
+        isExportMenuOpen &&
+        exportMenuRef.current &&
+        !exportMenuRef.current.contains(e.target as Node)
+      ) {
+        setIsExportMenuOpen(false);
+      }
     };
     document.addEventListener("mousedown", handleOutside);
     return () => document.removeEventListener("mousedown", handleOutside);
-  }, [isRewriteMenuOpen]);
+  }, [isRewriteMenuOpen, isExportMenuOpen]);
 
   const sendTranslationHttpRequest = useCallback(
     async (params: {
@@ -235,9 +277,10 @@ export function BilingualEditorApp({
 
           if (payload.code === "MISSING_API_KEY" || res.status === 503) {
             setApiStatus("missing");
+            setIsConfigBannerCollapsed(false);
             setMissingKeyAlert(
               payload.error ||
-                "服务端尚未配置 GEMINI_API_KEY。请在项目根目录 .env.local 中填入密钥后重启服务。"
+                "服务端尚未配置 GEMINI_API_KEY。请在环境变量或 .env.local 中填入密钥后重试。"
             );
             dispatch({
               type: "FAIL_TRANSLATION",
@@ -245,8 +288,7 @@ export function BilingualEditorApp({
               requestId: params.requestId,
               status: "missing_key",
               errorMessage:
-                payload.error ||
-                "未配置 GEMINI_API_KEY，配置后可点击重试。",
+                payload.error || "未配置 GEMINI_API_KEY，配置后可点击重试。",
             });
             return { missingKey: true };
           }
@@ -300,12 +342,9 @@ export function BilingualEditorApp({
         return {};
       }
 
-      const sourceText =
-        direction === "en-to-zh" ? livePair.en : livePair.zh;
+      const sourceText = direction === "en-to-zh" ? livePair.en : livePair.zh;
       const sourceRevision =
-        direction === "en-to-zh"
-          ? livePair.enRevision
-          : livePair.zhRevision;
+        direction === "en-to-zh" ? livePair.enRevision : livePair.zhRevision;
 
       const requestId = ++requestCounterRef.current;
       dispatch({
@@ -403,8 +442,7 @@ export function BilingualEditorApp({
             haltedByMissingKey = true;
             dispatch({
               type: "MARK_QUEUED_MISSING_KEY",
-              errorMessage:
-                "未配置 GEMINI_API_KEY，配置后可点击重试翻译该句。",
+              errorMessage: "未配置 GEMINI_API_KEY，配置后可点击重试翻译该句。",
             });
             setBatchProgress({
               running: false,
@@ -424,9 +462,7 @@ export function BilingualEditorApp({
       };
 
       const workerCount = Math.min(BATCH_CONCURRENCY, pairIds.length);
-      await Promise.all(
-        Array.from({ length: workerCount }, () => worker())
-      );
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
       if (batchGenerationRef.current === generation && !haltedByMissingKey) {
         setBatchProgress({ running: false, completed: total, total });
@@ -442,6 +478,7 @@ export function BilingualEditorApp({
       setToolbarHint(null);
       setOpenTypoId(null);
       setIsRewriteMenuOpen(false);
+      setIsExportMenuOpen(false);
       setEditingCell(null);
       setSelectedTarget(null);
       dispatch({ type: "LOAD_DOCUMENT", document: doc });
@@ -450,26 +487,79 @@ export function BilingualEditorApp({
     [clearAllDebounceTimers, dispatch, startBatchTranslationQueue]
   );
 
-  // --- Top Entry Handlers: File Upload (.docx, .txt, legacy .doc prompt) & Paste English ---
+  const handleRestoreSample = useCallback(() => {
+    clearAllDebounceTimers();
+    batchGenerationRef.current += 1;
+    setBatchProgress({ running: false, completed: 0, total: 0 });
+    setImportError(null);
+    setToolbarHint(null);
+    setOpenTypoId(null);
+    setEditingCell(null);
+    setSelectedTarget(null);
+    dispatch({ type: "LOAD_DOCUMENT", document: createSampleDocument() });
+    showToast("已恢复内置双语示例文稿");
+  }, [clearAllDebounceTimers, dispatch, showToast]);
+
+  // --- File Upload & Drag-and-Drop ---
+
+  const processFileObject = useCallback(
+    async (file: File) => {
+      setImportError(null);
+      try {
+        const buffer = await file.arrayBuffer();
+        const doc = await parseUploadedFile(file.name, new Uint8Array(buffer));
+        setIsPasteOpen(false);
+        loadImportedDocument(doc);
+        showToast(`已导入《${doc.title}》`);
+      } catch (err) {
+        if (err instanceof DocParseError) {
+          setImportError(err.message);
+        } else {
+          setImportError(
+            "读取文件失败，请确认文件格式为英文 .docx 或 UTF-8 .txt。"
+          );
+        }
+      }
+    },
+    [loadImportedDocument, showToast]
+  );
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    // Reset input value so uploading the same filename again still triggers onChange
     e.target.value = "";
     if (!file) return;
+    await processFileObject(file);
+  };
 
-    setImportError(null);
-    try {
-      const buffer = await file.arrayBuffer();
-      const doc = await parseUploadedFile(file.name, new Uint8Array(buffer));
-      setIsPasteOpen(false);
-      loadImportedDocument(doc);
-    } catch (err) {
-      if (err instanceof DocParseError) {
-        setImportError(err.message);
-      } else {
-        setImportError("读取文件失败，请确认文件格式为英文 .docx 或 UTF-8 .txt。");
-      }
+  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDraggingFile(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingFile(false);
+    }
+  };
+
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setIsDraggingFile(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      await processFileObject(file);
     }
   };
 
@@ -588,9 +678,7 @@ export function BilingualEditorApp({
         return;
       }
 
-      if (
-        latestPair.pendingDirection === directionForEditedLanguage(lang)
-      ) {
+      if (latestPair.pendingDirection === directionForEditedLanguage(lang)) {
         scheduleDebouncedTranslation(pairId, lang);
       }
     },
@@ -607,6 +695,24 @@ export function BilingualEditorApp({
     },
     [clearPairDebounce, triggerPairTranslation]
   );
+
+  const handleRetryAllFailed = useCallback(async () => {
+    const failedPairs: Array<{ id: string; dir: TranslationDirection }> = [];
+    for (const block of stateRef.current.document.blocks) {
+      for (const pair of block.pairs) {
+        if (pair.status === "error" || pair.status === "missing_key") {
+          failedPairs.push({
+            id: pair.id,
+            dir: pair.activeDirection ?? "en-to-zh",
+          });
+        }
+      }
+    }
+    for (const item of failedPairs) {
+      const outcome = await triggerPairTranslation(item.id, item.dir, false);
+      if (outcome.missingKey) break;
+    }
+  }, [triggerPairTranslation]);
 
   const handleResolveConflict = useCallback(
     (pairId: string, direction: TranslationDirection) => {
@@ -658,7 +764,9 @@ export function BilingualEditorApp({
         });
 
         if (!res.ok) {
-          let payload: ApiErrorPayload = { error: "获取改写建议失败，请重试。" };
+          let payload: ApiErrorPayload = {
+            error: "获取改写建议失败，请重试。",
+          };
           try {
             payload = (await res.json()) as ApiErrorPayload;
           } catch {
@@ -666,6 +774,7 @@ export function BilingualEditorApp({
           }
           if (payload.code === "MISSING_API_KEY" || res.status === 503) {
             setApiStatus("missing");
+            setIsConfigBannerCollapsed(false);
             setMissingKeyAlert(
               payload.error ||
                 "服务端尚未配置 GEMINI_API_KEY，无法调用在线改写。"
@@ -720,17 +829,12 @@ export function BilingualEditorApp({
       nextTranslationRequestId: transReqId,
     });
 
-    const updatedPair = findPairInDocument(
-      nextState.document,
-      proposal.pairId
-    );
+    const updatedPair = findPairInDocument(nextState.document, proposal.pairId);
     if (!updatedPair) return;
 
     const dir = directionForEditedLanguage(proposal.lang);
     const sourceRevision =
-      proposal.lang === "en"
-        ? updatedPair.enRevision
-        : updatedPair.zhRevision;
+      proposal.lang === "en" ? updatedPair.enRevision : updatedPair.zhRevision;
     const sourceText =
       proposal.lang === "en" ? updatedPair.en : updatedPair.zh;
 
@@ -782,7 +886,9 @@ export function BilingualEditorApp({
         });
 
         if (!res.ok) {
-          let payload: ApiErrorPayload = { error: "错字检查请求失败，请重试。" };
+          let payload: ApiErrorPayload = {
+            error: "错字检查请求失败，请重试。",
+          };
           try {
             payload = (await res.json()) as ApiErrorPayload;
           } catch {
@@ -790,6 +896,7 @@ export function BilingualEditorApp({
           }
           if (payload.code === "MISSING_API_KEY" || res.status === 503) {
             setApiStatus("missing");
+            setIsConfigBannerCollapsed(false);
             const msg =
               payload.error ||
               "服务端尚未配置 GEMINI_API_KEY，无法调用错字检查。";
@@ -851,7 +958,6 @@ export function BilingualEditorApp({
         liveText.slice(targetIssue.startOffset, targetIssue.endOffset) !==
           targetIssue.original
       ) {
-        // Stale suggestion on an already-edited sentence: discard safely without applying
         dispatch({ type: "IGNORE_TYPO_ISSUE", issueId });
         setOpenTypoId(null);
         return;
@@ -899,6 +1005,62 @@ export function BilingualEditorApp({
     [dispatch]
   );
 
+  // --- Copy & Export Handlers ---
+
+  const copyTextToClipboard = useCallback(
+    async (content: string, successLabel: string) => {
+      setIsExportMenuOpen(false);
+      if (!content.trim()) {
+        showToast("当前没有可复制的文本内容");
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(content);
+        showToast(successLabel);
+      } catch {
+        showToast("浏览器未授予剪贴板权限，请改用下载导出");
+      }
+    },
+    [showToast]
+  );
+
+  const handleCopySingleSentence = useCallback(
+    (text: string, lang: Language) => {
+      void copyTextToClipboard(
+        text,
+        lang === "en" ? "已复制该句英文" : "已复制该句中文"
+      );
+    },
+    [copyTextToClipboard]
+  );
+
+  const handleDownloadFile = useCallback(
+    (format: "md" | "txt") => {
+      setIsExportMenuOpen(false);
+      const content = formatBilingualText(
+        stateRef.current.document,
+        format === "md"
+      );
+      const safeTitle =
+        stateRef.current.document.title
+          .replace(/[\\/:*?"<>|]+/g, "-")
+          .trim() || "transide-bilingual";
+      const blob = new Blob([content], {
+        type: "text/plain;charset=utf-8",
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${safeTitle}-双语对照.${format}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      showToast(`已下载 ${safeTitle}-双语对照.${format}`);
+    },
+    [showToast]
+  );
+
   // Pre-group typo issues by `${pairId}:${lang}` for O(1) per-row lookup
   const typoIssuesByCell = useMemo(() => {
     const map = new Map<string, TypoIssue[]>();
@@ -915,21 +1077,81 @@ export function BilingualEditorApp({
     return map;
   }, [state.typoIssues]);
 
-  const totalSentenceCount = useMemo(() => {
-    let count = 0;
-    for (const b of state.document.blocks) {
-      count += b.pairs.length;
-    }
-    return count;
-  }, [state.document.blocks]);
+  const docStats = useMemo(
+    () => computeDocumentStats(state.document),
+    [state.document]
+  );
 
   const openTypoCount = useMemo(
     () => state.typoIssues.filter((i) => i.status === "open").length,
     [state.typoIssues]
   );
 
+  const pastePreviewStats = useMemo(() => {
+    const trimmed = pasteText.trim();
+    if (!trimmed) return null;
+    const paragraphs = trimmed
+      .split(/\r?\n+/)
+      .filter((line) => line.trim().length > 0).length;
+    const words = trimmed.split(/\s+/).length;
+    return { paragraphs, words };
+  }, [pasteText]);
+
+  // Precompute global sentence indices across blocks
+  const blockWithIndices = useMemo(() => {
+    const result: Array<{
+      block: ExtendedBilingualDocument["blocks"][number];
+      items: Array<{
+        pair: ExtendedBilingualDocument["blocks"][number]["pairs"][number];
+        index: number;
+      }>;
+    }> = [];
+    let nextIndex = 1;
+    for (const block of state.document.blocks) {
+      const items = [];
+      for (const pair of block.pairs) {
+        items.push({ pair, index: nextIndex });
+        nextIndex += 1;
+      }
+      result.push({ block, items });
+    }
+    return result;
+  }, [state.document.blocks]);
+
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {isDraggingFile && (
+        <div className="dropzone-overlay" aria-hidden="true">
+          <div className="dropzone-card">
+            <svg
+              width="32"
+              height="32"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.7"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              style={{ color: "var(--accent-primary)", margin: "0 auto" }}
+            >
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+            <p className="dropzone-title">松开鼠标导入文稿</p>
+            <p className="dropzone-desc">
+              支持英文 .docx（保留标题与段落层级）及 UTF-8 .txt
+            </p>
+          </div>
+        </div>
+      )}
+
       <header className="top-header">
         <div className="top-header-inner">
           <div className="brand-group">
@@ -959,9 +1181,25 @@ export function BilingualEditorApp({
               id="upload-file-btn"
               data-testid="upload-file-btn"
               className="btn"
+              title="支持英文 .docx 与 UTF-8 .txt，也可直接拖拽文件到页面"
               onClick={() => fileInputRef.current?.click()}
             >
-              上传文件
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="17 8 12 3 7 8" />
+                <line x1="12" y1="3" x2="12" y2="15" />
+              </svg>
+              <span>上传文件</span>
             </button>
 
             <button
@@ -975,7 +1213,21 @@ export function BilingualEditorApp({
                 setIsPasteOpen((prev) => !prev);
               }}
             >
-              粘贴英文
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+                <rect x="8" y="2" width="8" height="4" rx="1" ry="1" />
+              </svg>
+              <span>粘贴英文</span>
             </button>
           </div>
         </div>
@@ -996,59 +1248,134 @@ export function BilingualEditorApp({
                 粘贴英文正文
               </label>
               <span className="paste-drawer-hint">
-                保留换行段落分组，自动识别 Dr.、e.g.、3.14 等常见缩写与小数分句
+                保留换行段落分组，自动处理 Dr.、e.g.、3.14 等缩写与小数分句（支持
+                Ctrl/⌘ + Enter 快捷导入）
               </span>
             </div>
             <textarea
               id="paste-english-input"
               data-testid="paste-english-input"
               className="paste-textarea"
-              placeholder="在此粘贴一段或多段英文内容，点击下方“开始对照翻译”立即进入双栏编辑…"
+              placeholder="在此粘贴一段或多段英文内容，点击“开始对照翻译”立即进入双栏编辑…"
               value={pasteText}
               onChange={(e) => setPasteText(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  if (pasteText.trim()) {
+                    e.preventDefault();
+                    handleStartPasteTranslate();
+                  }
+                }
+              }}
             />
             <div className="paste-drawer-footer">
-              <button
-                type="button"
-                id="cancel-paste-btn"
-                className="btn btn-sm"
-                onClick={() => setIsPasteOpen(false)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                id="start-paste-translate-btn"
-                data-testid="start-paste-translate-btn"
-                className="btn btn-primary btn-sm"
-                disabled={!pasteText.trim()}
-                onClick={handleStartPasteTranslate}
-              >
-                开始对照翻译
-              </button>
+              <div className="paste-drawer-meta">
+                <button
+                  type="button"
+                  id="fill-demo-paste-btn"
+                  data-testid="fill-demo-paste-btn"
+                  className="btn btn-ghost btn-xs"
+                  onClick={() => setPasteText(QUICK_DEMO_PASTE_TEXT)}
+                >
+                  填入示例短文
+                </button>
+                {pastePreviewStats && (
+                  <span>
+                    已识别 {pastePreviewStats.paragraphs} 段 · 约{" "}
+                    {pastePreviewStats.words} 词
+                  </span>
+                )}
+              </div>
+              <div className="paste-drawer-btns">
+                <button
+                  type="button"
+                  id="cancel-paste-btn"
+                  className="btn btn-sm"
+                  onClick={() => setIsPasteOpen(false)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  id="start-paste-translate-btn"
+                  data-testid="start-paste-translate-btn"
+                  className="btn btn-primary btn-sm"
+                  disabled={!pasteText.trim()}
+                  onClick={handleStartPasteTranslate}
+                >
+                  开始对照翻译
+                </button>
+              </div>
             </div>
           </div>
         </section>
       )}
 
       <div className="banners-stack">
-        {apiStatus === "missing" && (
+        {apiStatus === "missing" && !isConfigBannerCollapsed && (
           <div
             className="notice-banner notice-banner-amber"
             role="status"
             data-testid="api-config-banner"
           >
-            <div>
-              <strong>当前未检测到服务端 API 密钥（示例体验模式）：</strong>
-              {missingKeyAlert ? (
-                <span> {missingKeyAlert} </span>
-              ) : (
-                <span>
-                  页面已加载内置双语示例，可直接体验双栏排版、句对同步高亮与就地编辑。如需实际调用 Gemini 翻译、改写与错字检查，请复制{" "}
-                  <code>.env.example</code> 为 <code>.env.local</code> 并填入{" "}
-                  <code>GEMINI_API_KEY</code> 后重启服务。
-                </span>
+            <div style={{ flex: 1 }}>
+              <div>
+                <strong>当前未配置服务端密钥（示例体验模式）：</strong>
+                {missingKeyAlert ? (
+                  <span> {missingKeyAlert} </span>
+                ) : (
+                  <span>
+                    已加载内置双语示例，可直接体验双栏排版、句对高亮与就地编辑。需要调用在线
+                    Gemini 翻译、改写或查错字时，在服务端环境变量或{" "}
+                    <code>.env.local</code> 中配置 <code>GEMINI_API_KEY</code>{" "}
+                    即可。
+                  </span>
+                )}
+              </div>
+
+              {showSetupSteps && (
+                <div className="setup-steps-box">
+                  <div className="setup-step-card">
+                    <strong>1. 免费获取密钥</strong>
+                    <div>
+                      前往 Google AI Studio 点击 Get API key 即可免费生成（无需绑卡，默认享有免费层额度）。
+                    </div>
+                  </div>
+                  <div className="setup-step-card">
+                    <strong>2. Vercel 部署配置</strong>
+                    <div>
+                      在 Vercel 项目的 Settings → Environment Variables 中添加{" "}
+                      <code>GEMINI_API_KEY</code> 后重新部署。
+                    </div>
+                  </div>
+                  <div className="setup-step-card">
+                    <strong>3. 本地开发配置</strong>
+                    <div>
+                      复制 <code>.env.example</code> 为 <code>.env.local</code>
+                      ，填入 <code>GEMINI_API_KEY=...</code> 后重启{" "}
+                      <code>npm run dev</code>。
+                    </div>
+                  </div>
+                </div>
               )}
+            </div>
+
+            <div className="notice-actions">
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                onClick={() => setShowSetupSteps((prev) => !prev)}
+              >
+                {showSetupSteps ? "收起步骤" : "配置指南"}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                aria-label="收起密钥提示"
+                onClick={() => setIsConfigBannerCollapsed(true)}
+              >
+                收起
+              </button>
             </div>
           </div>
         )}
@@ -1109,12 +1436,39 @@ export function BilingualEditorApp({
             <span className="doc-title-badge" title={state.document.title}>
               {state.document.title}
             </span>
-            {state.document.isSample && (
+            {state.document.isSample ? (
               <span className="sample-tag" data-testid="sample-doc-badge">
                 双语示例文档
               </span>
+            ) : (
+              <button
+                type="button"
+                id="restore-sample-btn"
+                data-testid="restore-sample-btn"
+                className="btn btn-ghost btn-xs"
+                onClick={handleRestoreSample}
+              >
+                恢复示例
+              </button>
             )}
-            <span className="api-status-pill" title={`服务端模型：${modelName}`}>
+
+            <button
+              type="button"
+              className={`api-status-pill ${
+                !apiConfigured ? "api-status-pill-clickable" : ""
+              }`}
+              title={
+                apiConfigured
+                  ? `服务端模型：${modelName}`
+                  : "点击展开 GEMINI_API_KEY 配置说明"
+              }
+              onClick={() => {
+                if (!apiConfigured) {
+                  setIsConfigBannerCollapsed(false);
+                  setShowSetupSteps(true);
+                }
+              }}
+            >
               <span
                 className={`status-dot ${
                   apiConfigured ? "status-dot-ready" : "status-dot-demo"
@@ -1124,10 +1478,23 @@ export function BilingualEditorApp({
               <span>
                 {apiConfigured ? "Gemini 服务就绪" : "未配置密钥 · 示例可编辑"}
               </span>
-            </span>
+            </button>
+
             <span className="selection-indicator">
-              共 {totalSentenceCount} 句对
+              共 {docStats.pairCount} 句对
             </span>
+
+            {docStats.failedOrMissingCount > 0 && (
+              <button
+                type="button"
+                id="retry-all-btn"
+                data-testid="retry-all-btn"
+                className="btn btn-xs"
+                onClick={() => void handleRetryAllFailed()}
+              >
+                全部重试 ({docStats.failedOrMissingCount})
+              </button>
+            )}
           </div>
 
           <div className="toolbar-tools">
@@ -1140,7 +1507,7 @@ export function BilingualEditorApp({
                 : "点击任一句子可改写"}
             </span>
 
-            <div className="rewrite-menu-container" ref={rewriteMenuRef}>
+            <div className="menu-anchor" ref={rewriteMenuRef}>
               <button
                 type="button"
                 id="rewrite-menu-btn"
@@ -1148,11 +1515,9 @@ export function BilingualEditorApp({
                 className="btn btn-sm"
                 aria-haspopup="menu"
                 aria-expanded={isRewriteMenuOpen}
-                onMouseDown={(e) => {
-                  // Prevent stealing focus from the currently edited sentence textarea
-                  e.preventDefault();
-                }}
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
+                  setIsExportMenuOpen(false);
                   if (!selectedTarget) {
                     setToolbarHint(
                       "请先点击左侧英文或右侧中文中的任意一句，再选择“改写”。"
@@ -1162,12 +1527,12 @@ export function BilingualEditorApp({
                   setIsRewriteMenuOpen((prev) => !prev);
                 }}
               >
-                改写 ▾
+                <span>改写 ▾</span>
               </button>
 
               {isRewriteMenuOpen && selectedTarget && (
                 <div
-                  className="rewrite-dropdown"
+                  className="dropdown-panel dropdown-panel-left"
                   role="menu"
                   data-testid="rewrite-dropdown"
                 >
@@ -1184,7 +1549,7 @@ export function BilingualEditorApp({
                       role="menuitem"
                       id={`rewrite-style-${style}`}
                       data-testid={`rewrite-style-${style}`}
-                      className="rewrite-option-btn"
+                      className="dropdown-item-btn"
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => {
                         void requestRewriteForTarget(
@@ -1195,14 +1560,12 @@ export function BilingualEditorApp({
                       }}
                     >
                       <span>{REWRITE_STYLE_LABELS[style]}</span>
-                      <span className="rewrite-option-desc">{desc}</span>
+                      <span className="dropdown-item-desc">{desc}</span>
                     </button>
                   ))}
                 </div>
               )}
             </div>
-
-            <span className="toolbar-divider" aria-hidden="true" />
 
             <button
               type="button"
@@ -1221,6 +1584,107 @@ export function BilingualEditorApp({
                   ? `检查错字 (${openTypoCount})`
                   : "检查错字"}
             </button>
+
+            <span className="toolbar-divider" aria-hidden="true" />
+
+            <div
+              className="view-segmented"
+              role="group"
+              aria-label="排版视图切换"
+            >
+              <button
+                type="button"
+                className="view-seg-btn"
+                data-active={layoutMode === "side-by-side" ? "true" : "false"}
+                onClick={() => setLayoutMode("side-by-side")}
+              >
+                双栏
+              </button>
+              <button
+                type="button"
+                className="view-seg-btn"
+                data-active={layoutMode === "stacked" ? "true" : "false"}
+                onClick={() => setLayoutMode("stacked")}
+              >
+                上下
+              </button>
+            </div>
+
+            <div className="menu-anchor" ref={exportMenuRef}>
+              <button
+                type="button"
+                id="export-menu-btn"
+                data-testid="export-menu-btn"
+                className="btn btn-sm"
+                aria-haspopup="menu"
+                aria-expanded={isExportMenuOpen}
+                onClick={() => {
+                  setIsRewriteMenuOpen(false);
+                  setIsExportMenuOpen((prev) => !prev);
+                }}
+              >
+                <span>导出 ▾</span>
+              </button>
+
+              {isExportMenuOpen && (
+                <div
+                  className="dropdown-panel"
+                  role="menu"
+                  data-testid="export-dropdown"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="export-copy-zh"
+                    className="dropdown-item-btn"
+                    onClick={() =>
+                      void copyTextToClipboard(
+                        formatChineseOnly(state.document, false),
+                        "已复制全部中文译文"
+                      )
+                    }
+                  >
+                    <span>复制中文译文</span>
+                    <span className="dropdown-item-desc">纯译文</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="export-copy-bilingual"
+                    className="dropdown-item-btn"
+                    onClick={() =>
+                      void copyTextToClipboard(
+                        formatBilingualText(state.document, false),
+                        "已复制英中对照全文"
+                      )
+                    }
+                  >
+                    <span>复制英中对照</span>
+                    <span className="dropdown-item-desc">剪贴板</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="export-download-md"
+                    className="dropdown-item-btn"
+                    onClick={() => handleDownloadFile("md")}
+                  >
+                    <span>下载双语 .md</span>
+                    <span className="dropdown-item-desc">保留标题</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="export-download-txt"
+                    className="dropdown-item-btn"
+                    onClick={() => handleDownloadFile("txt")}
+                  >
+                    <span>下载双语 .txt</span>
+                    <span className="dropdown-item-desc">UTF-8</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </nav>
 
@@ -1251,6 +1715,7 @@ export function BilingualEditorApp({
       <main className="manuscript-wrapper">
         <article
           className="manuscript-sheet"
+          data-layout={layoutMode}
           aria-label="英中双向对照文档正文"
         >
           <div className="column-header-row" aria-hidden="true">
@@ -1265,7 +1730,7 @@ export function BilingualEditorApp({
           </div>
 
           <div className="document-body" data-testid="document-body">
-            {state.document.blocks.map((block) => (
+            {blockWithIndices.map(({ block, items }) => (
               <section
                 key={block.id}
                 id={`block-${block.id}`}
@@ -1273,7 +1738,7 @@ export function BilingualEditorApp({
                 data-block-type={block.type}
                 className="paragraph-block"
               >
-                {block.pairs.map((pair) => {
+                {items.map(({ pair, index }) => {
                   const isHovered = state.hoveredPairId === pair.id;
                   const isActive =
                     editingCell?.pairId === pair.id ||
@@ -1282,6 +1747,9 @@ export function BilingualEditorApp({
                       state.typoIssues.some(
                         (i) => i.id === openTypoId && i.pairId === pair.id
                       ));
+
+                  const focusedLang =
+                    editingCell?.pairId === pair.id ? editingCell.lang : null;
 
                   const rowRewriteProposal =
                     state.rewriteProposal?.pairId === pair.id
@@ -1292,8 +1760,10 @@ export function BilingualEditorApp({
                     <SentencePairRow
                       key={pair.id}
                       pair={pair}
+                      sentenceIndex={index}
                       isHovered={isHovered}
                       isActive={isActive}
+                      focusedLang={focusedLang}
                       batchCompletedCount={batchProgress.completed}
                       batchTotalCount={batchProgress.total}
                       enTypoIssues={
@@ -1321,14 +1791,43 @@ export function BilingualEditorApp({
                       }}
                       onAdoptRewrite={handleAdoptRewrite}
                       onCancelRewrite={handleCancelRewrite}
+                      onCopySentence={handleCopySingleSentence}
                     />
                   );
                 })}
               </section>
             ))}
           </div>
+
+          <footer className="manuscript-footer" data-testid="manuscript-footer">
+            <div className="footer-stats">
+              <span>英文 {docStats.enWordCount} 词</span>
+              <span>·</span>
+              <span>中文 {docStats.zhCharCount} 字</span>
+              <span>·</span>
+              <span>对齐句对 {docStats.pairCount} 组</span>
+            </div>
+            <div className="footer-tips">
+              <span>支持拖拽 .docx / .txt 到页面任意位置导入</span>
+              <span>·</span>
+              <span>
+                按 <kbd className="kbd-tag">Tab</kbd> 顺序切换句对
+              </span>
+            </div>
+          </footer>
         </article>
       </main>
+
+      {toastMessage && (
+        <div
+          className="toast-pill"
+          role="status"
+          aria-live="polite"
+          data-testid="toast-pill"
+        >
+          {toastMessage}
+        </div>
+      )}
     </div>
   );
 }
