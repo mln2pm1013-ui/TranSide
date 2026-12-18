@@ -1,9 +1,14 @@
 import JSZip from "jszip";
-import { splitEnglishSentences } from "./sentenceSplitter";
+import {
+  detectDominantLanguage,
+  splitChineseSentences,
+  splitEnglishSentences,
+} from "./sentenceSplitter";
 import type {
   BilingualDocument,
   BlockType,
   DocumentBlock,
+  Language,
   SentencePair,
 } from "./types";
 
@@ -24,7 +29,6 @@ export class DocParseError extends Error {
   }
 }
 
-/** OLE2 Compound Binary File magic bytes used by legacy Word 97-2003 (.doc) */
 const OLE2_MAGIC = [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
 
 export function hasOle2Signature(bytes: Uint8Array): boolean {
@@ -51,16 +55,49 @@ export interface RawBlock {
   text: string;
 }
 
+export function createBlankDocument(title = "未命名双语文稿"): BilingualDocument {
+  const docId = `blank-${createDocUid()}`;
+  const blockId = `${docId}-b1`;
+  return {
+    id: docId,
+    title,
+    sourceLabel: "新建空白文稿",
+    isSample: false,
+    blocks: [
+      {
+        id: blockId,
+        type: "paragraph",
+        pairs: [
+          {
+            id: `${blockId}-s1`,
+            en: "",
+            zh: "",
+            enRevision: 0,
+            zhRevision: 0,
+            status: "idle",
+          },
+        ],
+      },
+    ],
+  };
+}
+
 export function buildDocumentFromRawBlocks(
   rawBlocks: RawBlock[],
   options: {
     title: string;
     sourceLabel: string;
     initialStatus?: "queued" | "idle";
+    sourceLang?: Language;
   }
 ): BilingualDocument {
   const docId = `doc-${createDocUid()}`;
   const initialStatus = options.initialStatus ?? "queued";
+  const combinedSampleText = rawBlocks.map((b) => b.text).join("\n");
+  const sourceLang: Language =
+    options.sourceLang ?? detectDominantLanguage(combinedSampleText);
+  const direction = sourceLang === "zh" ? "zh-to-en" : "en-to-zh";
+
   const blocks: DocumentBlock[] = [];
 
   rawBlocks.forEach((raw, blockIndex) => {
@@ -68,18 +105,22 @@ export function buildDocumentFromRawBlocks(
     if (!cleaned) return;
 
     const isHeading = raw.type !== "paragraph";
-    const sentences = isHeading ? [cleaned] : splitEnglishSentences(cleaned);
+    const sentences = isHeading
+      ? [cleaned]
+      : sourceLang === "zh"
+        ? splitChineseSentences(cleaned)
+        : splitEnglishSentences(cleaned);
     if (sentences.length === 0) return;
 
     const blockId = `${docId}-b${blockIndex + 1}`;
     const pairs: SentencePair[] = sentences.map((sentence, sentIndex) => ({
       id: `${blockId}-s${sentIndex + 1}`,
-      en: sentence,
-      zh: "",
+      en: sourceLang === "en" ? sentence : "",
+      zh: sourceLang === "zh" ? sentence : "",
       enRevision: 0,
       zhRevision: 0,
       status: initialStatus,
-      activeDirection: initialStatus === "queued" ? "en-to-zh" : undefined,
+      activeDirection: initialStatus === "queued" ? direction : undefined,
     }));
 
     blocks.push({
@@ -92,7 +133,7 @@ export function buildDocumentFromRawBlocks(
   if (blocks.length === 0) {
     throw new DocParseError(
       "EMPTY_DOCUMENT",
-      "未检测到可翻译的英文正文内容，请检查文件或粘贴的文本。"
+      "未检测到可翻译的正文内容，请检查文件或粘贴的文本。"
     );
   }
 
@@ -105,9 +146,13 @@ export function buildDocumentFromRawBlocks(
   };
 }
 
-export function parsePlainEnglishText(
+export function parseBilingualInputText(
   rawText: string,
-  options?: { title?: string; sourceLabel?: string }
+  options?: {
+    title?: string;
+    sourceLabel?: string;
+    sourceLang?: Language;
+  }
 ): BilingualDocument {
   const cleanedInput = rawText.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
   const lines = cleanedInput
@@ -116,10 +161,7 @@ export function parsePlainEnglishText(
     .filter((line) => line.length > 0);
 
   if (lines.length === 0) {
-    throw new DocParseError(
-      "EMPTY_DOCUMENT",
-      "请输入或粘贴至少一句英文内容。"
-    );
+    throw new DocParseError("EMPTY_DOCUMENT", "请输入或粘贴至少一句中文或英文内容。");
   }
 
   const rawBlocks: RawBlock[] = lines.map((line) => {
@@ -132,16 +174,36 @@ export function parsePlainEnglishText(
     return { type: "paragraph", text: line };
   });
 
+  const resolvedLang =
+    options?.sourceLang ?? detectDominantLanguage(cleanedInput);
+
   const inferredTitle =
     options?.title ??
     (rawBlocks[0].type !== "paragraph"
       ? rawBlocks[0].text.slice(0, 60)
-      : "粘贴的英文文稿");
+      : resolvedLang === "zh"
+        ? "粘贴的中文文稿"
+        : "粘贴的英文文稿");
 
   return buildDocumentFromRawBlocks(rawBlocks, {
     title: inferredTitle,
-    sourceLabel: options?.sourceLabel ?? "粘贴英文",
+    sourceLabel:
+      options?.sourceLabel ?? (resolvedLang === "zh" ? "粘贴中文" : "粘贴英文"),
     initialStatus: "queued",
+    sourceLang: resolvedLang,
+  });
+}
+
+/**
+ * Backwards-compatible English plain text parser (explicitly defaults to sourceLang: "en" unless overridden).
+ */
+export function parsePlainEnglishText(
+  rawText: string,
+  options?: { title?: string; sourceLabel?: string; sourceLang?: Language }
+): BilingualDocument {
+  return parseBilingualInputText(rawText, {
+    ...options,
+    sourceLang: options?.sourceLang ?? "en",
   });
 }
 
@@ -200,7 +262,8 @@ function parseXmlTree(xml: string): XmlNode {
   const root: XmlNode = { tag: "__root__", attrs: {}, children: [] };
   const stack: XmlNode[] = [root];
 
-  const tokenRegex = /<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[([\s\S]*?)\]\]>|<!DOCTYPE[\s\S]*?>|<\/([A-Za-z_][\w:.-]*)\s*>|<([A-Za-z_][\w:.-]*)([^>]*?)(\/?)>|([^<]+)/g;
+  const tokenRegex =
+    /<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!\[CDATA\[([\s\S]*?)\]\]>|<!DOCTYPE[\s\S]*?>|<\/([A-Za-z_][\w:.-]*)\s*>|<([A-Za-z_][\w:.-]*)([^>]*?)(\/?)>|([^<]+)/g;
   let match: RegExpExecArray | null;
 
   while ((match = tokenRegex.exec(xml)) !== null) {
@@ -211,7 +274,6 @@ function parseXmlTree(xml: string): XmlNode {
       current.children.push(cdata);
     } else if (closeTag !== undefined) {
       if (stack.length > 1) {
-        // Pop back to matching tag
         for (let idx = stack.length - 1; idx >= 1; idx--) {
           if (stack[idx].tag === closeTag) {
             stack.length = idx;
@@ -405,7 +467,8 @@ function detectParagraphBlockType(
 
 export async function parseDocxBytes(
   bytes: Uint8Array,
-  filename = "document.docx"
+  filename = "document.docx",
+  options?: { sourceLang?: Language }
 ): Promise<BilingualDocument> {
   if (hasOle2Signature(bytes)) {
     throw new DocParseError(
@@ -444,7 +507,6 @@ export async function parseDocxBytes(
 
   function collectParagraphs(node: XmlNode) {
     const local = localTagName(node.tag);
-    // Do not recurse into headers/footers/footnotes inside body if any
     if (local === "sectPr") return;
 
     if (local === "p") {
@@ -470,6 +532,7 @@ export async function parseDocxBytes(
     title: cleanBaseTitle,
     sourceLabel: filename,
     initialStatus: "queued",
+    sourceLang: options?.sourceLang,
   });
 }
 
@@ -502,7 +565,7 @@ export async function parseUploadedFile(
       );
     }
     const baseTitle = trimmedName.replace(/\.txt$/i, "").trim() || "文本文件";
-    return parsePlainEnglishText(decoded, {
+    return parseBilingualInputText(decoded, {
       title: baseTitle,
       sourceLabel: trimmedName,
     });
@@ -510,6 +573,6 @@ export async function parseUploadedFile(
 
   throw new DocParseError(
     "UNSUPPORTED_FORMAT",
-    "不支持的文件格式。请上传英文 .docx 或 UTF-8 编码的 .txt 文件（旧版 .doc 请另存为 .docx）。"
+    "不支持的文件格式。请上传中/英文 .docx 或 UTF-8 编码的 .txt 文件（旧版 .doc 请另存为 .docx）。"
   );
 }

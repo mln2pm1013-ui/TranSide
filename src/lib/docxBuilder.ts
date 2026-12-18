@@ -147,6 +147,30 @@ export async function buildChineseDocxBytes(
 }
 
 /**
+ * Exports pure English .docx preserving Heading 1/2/3 styles and joining sentences with single spaces.
+ */
+export async function buildEnglishDocxBytes(
+  doc: ExtendedBilingualDocument
+): Promise<Uint8Array> {
+  const paragraphs: DocxBuildParagraph[] = [];
+  for (const block of doc.blocks) {
+    const joinedEn = block.pairs
+      .map((p) => p.en.trim())
+      .filter(Boolean)
+      .join(" ");
+    const fallbackZh = block.pairs
+      .map((p) => p.zh.trim())
+      .filter(Boolean)
+      .join("");
+    const text = joinedEn || fallbackZh;
+    if (text) {
+      paragraphs.push({ type: block.type, text });
+    }
+  }
+  return buildDocxBytes(paragraphs);
+}
+
+/**
  * Exports a side-by-side bilingual .docx using clean 50%/50% two-column OOXML tables
  * so every English sentence aligns row-by-row with its Simplified Chinese translation in Word/WPS.
  */

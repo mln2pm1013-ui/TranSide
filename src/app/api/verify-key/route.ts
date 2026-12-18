@@ -6,10 +6,11 @@ import {
 } from "@/lib/geminiServer";
 
 export async function POST(request: Request) {
-  const creds = resolveRequestGeminiCredentials(request);
-
   try {
+    const creds = resolveRequestGeminiCredentials(request);
     const result = await verifyGeminiConnection({
+      provider: creds.provider,
+      baseUrl: creds.baseUrl,
       apiKey: creds.apiKey,
       model: creds.model,
     });

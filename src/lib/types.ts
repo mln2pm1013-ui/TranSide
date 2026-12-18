@@ -27,6 +27,112 @@ export const DOMAIN_PRESET_LABELS: Record<DomainPreset, string> = {
   literary: "人文出版",
 };
 
+export type LlmProviderType = "gemini" | "openai-compatible";
+
+export type LlmVendorPreset =
+  | "gemini"
+  | "deepseek"
+  | "openai"
+  | "qwen"
+  | "openrouter";
+
+export interface VendorPresetMeta {
+  id: LlmVendorPreset;
+  label: string;
+  shortLabel: string;
+  provider: LlmProviderType;
+  defaultBaseUrl: string;
+  keyPlaceholder: string;
+  keyPortalUrl: string;
+  keyPortalLabel: string;
+  models: Array<{ id: string; label: string }>;
+}
+
+export const LLM_VENDOR_PRESETS: Record<LlmVendorPreset, VendorPresetMeta> = {
+  gemini: {
+    id: "gemini",
+    label: "Google Gemini",
+    shortLabel: "Gemini",
+    provider: "gemini",
+    defaultBaseUrl: "",
+    keyPlaceholder: "粘贴 AIza... 开头的 Gemini API Key",
+    keyPortalUrl: "https://aistudio.google.com/apikey",
+    keyPortalLabel: "Google AI Studio 免费获取 ↗",
+    models: [
+      { id: "gemini-2.5-flash", label: "gemini-2.5-flash（推荐 · 均衡高速）" },
+      {
+        id: "gemini-2.5-flash-lite",
+        label: "gemini-2.5-flash-lite（极速 · 免费额度宽裕）",
+      },
+      { id: "gemini-2.5-pro", label: "gemini-2.5-pro（高精度复杂长句）" },
+    ],
+  },
+  deepseek: {
+    id: "deepseek",
+    label: "DeepSeek",
+    shortLabel: "DeepSeek",
+    provider: "openai-compatible",
+    defaultBaseUrl: "https://api.deepseek.com/v1",
+    keyPlaceholder: "粘贴 sk-... 开头的 DeepSeek API Key",
+    keyPortalUrl: "https://platform.deepseek.com/api_keys",
+    keyPortalLabel: "DeepSeek 开放平台获取 ↗",
+    models: [
+      { id: "deepseek-chat", label: "deepseek-chat（DeepSeek-V3 · 推荐）" },
+      { id: "deepseek-reasoner", label: "deepseek-reasoner（深度推理 R1）" },
+    ],
+  },
+  openai: {
+    id: "openai",
+    label: "OpenAI",
+    shortLabel: "OpenAI",
+    provider: "openai-compatible",
+    defaultBaseUrl: "https://api.openai.com/v1",
+    keyPlaceholder: "粘贴 sk-... 开头的 OpenAI API Key",
+    keyPortalUrl: "https://platform.openai.com/api-keys",
+    keyPortalLabel: "OpenAI Platform 获取 ↗",
+    models: [
+      { id: "gpt-4o-mini", label: "gpt-4o-mini（推荐 · 轻快高性价比）" },
+      { id: "gpt-4o", label: "gpt-4o（旗舰多语种精翻）" },
+    ],
+  },
+  qwen: {
+    id: "qwen",
+    label: "阿里百炼 Qwen",
+    shortLabel: "Qwen",
+    provider: "openai-compatible",
+    defaultBaseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    keyPlaceholder: "粘贴 sk-... 开头的百炼 DashScope API Key",
+    keyPortalUrl: "https://bailian.console.aliyun.com/",
+    keyPortalLabel: "阿里云百炼控制台获取 ↗",
+    models: [
+      { id: "qwen-plus", label: "qwen-plus（推荐 · 中英互译均衡）" },
+      { id: "qwen-max", label: "qwen-max（高阶出版级语感）" },
+      { id: "qwen-turbo", label: "qwen-turbo（极速响应）" },
+    ],
+  },
+  openrouter: {
+    id: "openrouter",
+    label: "OpenRouter",
+    shortLabel: "OpenRouter",
+    provider: "openai-compatible",
+    defaultBaseUrl: "https://openrouter.ai/api/v1",
+    keyPlaceholder: "粘贴 sk-or-... 开头的 OpenRouter Key",
+    keyPortalUrl: "https://openrouter.ai/keys",
+    keyPortalLabel: "OpenRouter Keys 获取 ↗",
+    models: [
+      {
+        id: "deepseek/deepseek-chat",
+        label: "deepseek/deepseek-chat（热门高性价比）",
+      },
+      { id: "openai/gpt-4o-mini", label: "openai/gpt-4o-mini" },
+      {
+        id: "google/gemini-2.5-flash",
+        label: "google/gemini-2.5-flash",
+      },
+    ],
+  },
+};
+
 export interface GlossaryEntry {
   id: string;
   en: string;
@@ -40,15 +146,19 @@ export interface GlossaryTermPair {
 }
 
 export interface CustomClientSettings {
-  /** User-supplied Gemini API key (BYOK); empty string means use server env if available */
+  provider: LlmProviderType;
+  vendorPreset: LlmVendorPreset;
+  /** User-supplied API key (BYOK); empty string means use server env if provider === "gemini" */
   apiKey: string;
-  /** User-selected Gemini model ID */
+  /** Selected model ID */
   model: string;
+  /** Optional custom HTTPS Base URL for OpenAI-compatible gateways */
+  baseUrl: string;
   /** Default false: keep key in memory only; true: persist in user's own browser localStorage */
   rememberInBrowser: boolean;
   /** Domain tone preset for tailored translation & rewriting */
   domainPreset: DomainPreset;
-  /** Optional free-text translation rule (e.g. "保留英文人名不音译") */
+  /** Optional free-text translation rule */
   customInstruction: string;
 }
 

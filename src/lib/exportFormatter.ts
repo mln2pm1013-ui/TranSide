@@ -15,6 +15,23 @@ function headingPrefix(type: BlockType, markdown: boolean): string {
   }
 }
 
+export function formatEnglishOnly(
+  doc: ExtendedBilingualDocument,
+  markdown = false
+): string {
+  const blocks: string[] = [];
+  for (const block of doc.blocks) {
+    const joined = block.pairs
+      .map((p) => p.en.trim())
+      .filter(Boolean)
+      .join(" ");
+    if (joined) {
+      blocks.push(`${headingPrefix(block.type, markdown)}${joined}`);
+    }
+  }
+  return blocks.join("\n\n");
+}
+
 export function formatChineseOnly(
   doc: ExtendedBilingualDocument,
   markdown = false
@@ -63,11 +80,13 @@ export function computeDocumentStats(doc: ExtendedBilingualDocument): {
   enWordCount: number;
   zhCharCount: number;
   failedOrMissingCount: number;
+  queuedCount: number;
 } {
   let pairCount = 0;
   let enWordCount = 0;
   let zhCharCount = 0;
   let failedOrMissingCount = 0;
+  let queuedCount = 0;
 
   for (const block of doc.blocks) {
     for (const pair of block.pairs) {
@@ -82,8 +101,17 @@ export function computeDocumentStats(doc: ExtendedBilingualDocument): {
       if (pair.status === "error" || pair.status === "missing_key") {
         failedOrMissingCount += 1;
       }
+      if (pair.status === "queued") {
+        queuedCount += 1;
+      }
     }
   }
 
-  return { pairCount, enWordCount, zhCharCount, failedOrMissingCount };
+  return {
+    pairCount,
+    enWordCount,
+    zhCharCount,
+    failedOrMissingCount,
+    queuedCount,
+  };
 }

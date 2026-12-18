@@ -1,7 +1,9 @@
+import { selectPrioritizedGlossary } from "./glossaryMatcher";
 import type {
   DomainPreset,
   GlossaryTermPair,
   Language,
+  LlmProviderType,
   RewriteStyle,
   TypoIssue,
 } from "./types";
@@ -44,28 +46,244 @@ export function getServerGeminiConfig(): {
   };
 }
 
+const ZERO_WIDTH_REGEX = /[\u200B-\u200D\uFEFF]/g;
+const PRINTABLE_ASCII_REGEX = /^[\x20-\x7E]*$/;
+const SAFE_MODEL_ID_REGEX = /^[A-Za-z0-9._:/-]{2,120}$/;
+
+function cleanHeaderValue(raw: string | null): string {
+  if (!raw) return "";
+  return raw.replace(ZERO_WIDTH_REGEX, "").trim();
+}
+
+const ALLOWED_OPENAI_GATEWAYS: Record<string, string[]> = {
+  "api.openai.com": ["/v1"],
+  "api.deepseek.com": ["/v1", ""],
+  "openrouter.ai": ["/api/v1"],
+  "dashscope.aliyuncs.com": ["/compatible-mode/v1"],
+  "dashscope-intl.aliyuncs.com": ["/compatible-mode/v1"],
+  "api.siliconflow.cn": ["/v1"],
+  "api.moonshot.cn": ["/v1"],
+  "api.groq.com": ["/openai/v1"],
+  "api.together.xyz": ["/v1"],
+};
+
+function isHardBlockedHostname(host: string): boolean {
+  if (!host || host.includes("*") || host.endsWith(".")) return true;
+  // Block IPv6 literals and raw colons
+  if (host.startsWith("[") || host.endsWith("]") || host.includes(":")) {
+    return true;
+  }
+  // Block all IPv4 dotted-quad or pure-integer IP literals (eliminates 127.0.0.1, 10/8, 172.16/12, 192.168/16, 169.254.169.254, 0.0.0.0)
+  if (/^\d+(?:\.\d+){0,3}$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) {
+    return true;
+  }
+  // Block single-label hosts and local/internal suffixes
+  if (!host.includes(".")) return true;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".home.arpa") ||
+    host.endsWith(".lan") ||
+    host.endsWith(".corp")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function getExtraAllowedHosts(): Set<string> {
+  const raw = (process.env.EXTRA_ALLOWED_LLM_HOSTS ?? "").trim();
+  if (!raw) return new Set();
+  const set = new Set<string>();
+  for (const part of raw.split(",")) {
+    const h = part.trim().toLowerCase();
+    if (!h || h.includes("/") || h.includes("*")) continue;
+    if (isHardBlockedHostname(h)) continue;
+    set.add(h);
+  }
+  return set;
+}
+
 /**
- * Resolves per-request BYOK header credentials first, falling back to server environment variables.
- * Never logs or persists user-provided keys.
+ * Validates and idempotently normalizes an OpenAI-compatible Base URL into a safe
+ * `${origin}${prefix}/chat/completions` HTTPS endpoint.
+ * Unconditionally blocks private/IP literals, non-HTTPS, non-443 ports, credentials,
+ * path traversal, and unlisted hosts to prevent SSRF or API key exfiltration.
  */
-export function resolveRequestGeminiCredentials(request: Request): {
+export function validateAndNormalizeOpenAiEndpoint(rawBaseUrl: string): string {
+  const cleaned = rawBaseUrl.replace(ZERO_WIDTH_REGEX, "").trim();
+  if (!cleaned) {
+    throw new GeminiServiceError(
+      "BAD_REQUEST",
+      "OpenAI 兼容模式缺少接口地址（Base URL）。",
+      400
+    );
+  }
+  if (cleaned.includes("\\") || cleaned.includes("..")) {
+    throw new GeminiServiceError(
+      "BAD_REQUEST",
+      "自定义接口地址包含非法路径字符。",
+      400
+    );
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new GeminiServiceError(
+      "BAD_REQUEST",
+      "自定义接口地址不是有效的 HTTPS URL。",
+      400
+    );
+  }
+
+  if (parsed.protocol !== "https:") {
+    throw new GeminiServiceError(
+      "BAD_REQUEST",
+      "为保障密钥传输安全，自定义接口地址仅支持 https:// 协议。",
+      400
+    );
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new GeminiServiceError(
+      "BAD_REQUEST",
+      "自定义接口地址不得包含账号密码、查询参数或锚点。",
+      400
+    );
+  }
+  if (parsed.port !== "" && parsed.port !== "443") {
+    throw new GeminiServiceError(
+      "BAD_REQUEST",
+      "自定义接口地址仅允许标准 HTTPS 443 端口。",
+      400
+    );
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  // Step 1: Unconditional SSRF hard block BEFORE checking any allowlist
+  if (isHardBlockedHostname(host)) {
+    throw new GeminiServiceError(
+      "BAD_REQUEST",
+      "不允许访问内网、本机或纯 IP 接口地址。",
+      400
+    );
+  }
+
+  // Normalize pathname idempotently (strip trailing slashes and optional `/chat/completions`)
+  let pathPrefix = parsed.pathname.replace(/\/+$/, "");
+  if (pathPrefix.endsWith("/chat/completions")) {
+    pathPrefix = pathPrefix
+      .slice(0, -"/chat/completions".length)
+      .replace(/\/+$/, "");
+  }
+
+  const builtInPrefixes = ALLOWED_OPENAI_GATEWAYS[host];
+  if (builtInPrefixes) {
+    if (!builtInPrefixes.includes(pathPrefix)) {
+      throw new GeminiServiceError(
+        "BAD_REQUEST",
+        `接口域名 ${host} 的路径前缀不在安全白名单内（标准路径：${builtInPrefixes[0] || "/"}）。`,
+        400
+      );
+    }
+    return `https://${host}${pathPrefix}/chat/completions`;
+  }
+
+  const extraHosts = getExtraAllowedHosts();
+  if (extraHosts.has(host)) {
+    if (pathPrefix && !/^(\/[A-Za-z0-9._-]+)+$/.test(pathPrefix)) {
+      throw new GeminiServiceError(
+        "BAD_REQUEST",
+        "自定义网关路径格式无效。",
+        400
+      );
+    }
+    return `https://${host}${pathPrefix}/chat/completions`;
+  }
+
+  throw new GeminiServiceError(
+    "BAD_REQUEST",
+    `不支持接口域名 "${host}"。为保护你的 API Key，当前仅允许官方 HTTPS 网关白名单（Gemini、DeepSeek、OpenAI、阿里百炼、OpenRouter 等）。`,
+    400
+  );
+}
+
+export interface ResolvedLlmCredentials {
+  provider: LlmProviderType;
   apiKey: string;
   model: string;
-} {
-  const serverCfg = getServerGeminiConfig();
-  const headerKey = (request.headers.get("x-user-gemini-key") ?? "").trim();
-  const headerModel = (request.headers.get("x-user-gemini-model") ?? "").trim();
+  baseUrl?: string;
+}
 
-  const safeModel =
-    headerModel && /^[A-Za-z0-9._-]{3,80}$/.test(headerModel)
-      ? headerModel
-      : serverCfg.model;
+/**
+ * Resolves per-request BYOK header credentials with strict cross-provider isolation:
+ * - When `provider === "openai-compatible"`, NEVER falls back to server `GEMINI_API_KEY`.
+ * - When `provider === "gemini"`, completely ignores `x-user-base-url`.
+ * Never logs or persists user-provided keys.
+ */
+export function resolveRequestGeminiCredentials(
+  request: Request
+): ResolvedLlmCredentials {
+  const serverCfg = getServerGeminiConfig();
+  const rawProvider = cleanHeaderValue(
+    request.headers.get("x-user-llm-provider")
+  );
+  const provider: LlmProviderType =
+    rawProvider === "openai-compatible" ? "openai-compatible" : "gemini";
+
+  const headerKey =
+    cleanHeaderValue(request.headers.get("x-user-api-key")) ||
+    cleanHeaderValue(request.headers.get("x-user-gemini-key"));
+
+  if (headerKey && !PRINTABLE_ASCII_REGEX.test(headerKey)) {
+    throw new GeminiServiceError(
+      "BAD_REQUEST",
+      "API Key 包含无效的非 ASCII 字符，请重新复制粘贴纯文本密钥。",
+      400
+    );
+  }
+
+  const headerModel =
+    cleanHeaderValue(request.headers.get("x-user-model")) ||
+    cleanHeaderValue(request.headers.get("x-user-gemini-model"));
+
+  const isModelValid =
+    Boolean(headerModel) &&
+    SAFE_MODEL_ID_REGEX.test(headerModel) &&
+    !headerModel.includes("..");
+
+  if (provider === "openai-compatible") {
+    if (headerModel && !isModelValid) {
+      throw new GeminiServiceError(
+        "BAD_REQUEST",
+        "所填模型 ID 格式无效，请检查模型名称。",
+        400
+      );
+    }
+    const rawBaseUrl =
+      cleanHeaderValue(request.headers.get("x-user-base-url")) ||
+      "https://api.openai.com/v1";
+    return {
+      provider: "openai-compatible",
+      // Strict isolation: NEVER fall back to serverCfg.apiKey!
+      apiKey: headerKey,
+      model: isModelValid ? headerModel : "deepseek-chat",
+      baseUrl: rawBaseUrl,
+    };
+  }
 
   return {
+    provider: "gemini",
     apiKey: headerKey || serverCfg.apiKey,
-    model: safeModel,
+    model: isModelValid ? headerModel : serverCfg.model,
+    baseUrl: undefined,
   };
 }
+
+export const resolveRequestLlmCredentials = resolveRequestGeminiCredentials;
 
 const DOMAIN_GUIDANCE: Record<DomainPreset, string> = {
   general: "准确、自然、流畅的标准书面语体。",
@@ -78,7 +296,7 @@ const DOMAIN_GUIDANCE: Record<DomainPreset, string> = {
 export function sanitizeGlossaryList(raw: unknown): GlossaryTermPair[] {
   if (!Array.isArray(raw)) return [];
   const cleaned: GlossaryTermPair[] = [];
-  for (const item of raw.slice(0, 60)) {
+  for (const item of raw.slice(0, 500)) {
     if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>;
     const en = typeof rec.en === "string" ? rec.en.trim() : "";
@@ -124,15 +342,11 @@ function buildCustomizationLines(options: {
     lines.push(`用户客定翻译要求：${options.customInstruction.trim()}`);
   }
   if (options.glossary && options.glossary.length > 0) {
-    const lowerSource = options.sourceText.toLowerCase();
-    // Prioritize glossary entries appearing in sourceText, or include up to 25 active terms
-    const relevant = options.glossary.filter((g) =>
-      options.sourceLang === "en"
-        ? lowerSource.includes(g.en.toLowerCase())
-        : options.sourceText.includes(g.zh)
+    const activeTerms = selectPrioritizedGlossary(
+      options.sourceText,
+      options.sourceLang,
+      options.glossary
     );
-    const activeTerms =
-      relevant.length > 0 ? relevant : options.glossary.slice(0, 25);
     if (activeTerms.length > 0) {
       const formatted = activeTerms
         .map((g) => `${g.en} = ${g.zh}`)
@@ -145,34 +359,188 @@ function buildCustomizationLines(options: {
   return lines;
 }
 
-interface GeminiGenerateOptions {
+interface StructuredLlmCallOptions {
+  provider?: LlmProviderType;
+  baseUrl?: string;
   systemInstruction: string;
   userPrompt: string;
+  jsonContractHint: string;
   responseSchema: Record<string, unknown>;
   temperature?: number;
+  maxTokens?: number;
   fetchImpl?: typeof fetch;
   apiKey?: string;
   model?: string;
 }
 
-function extractJsonObject(rawText: string): unknown {
-  const trimmed = rawText.trim();
+export function stripReasoningBlocks(rawText: string): string {
+  return rawText.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+}
+
+export function extractJsonObject(rawText: string): unknown {
+  const cleaned = stripReasoningBlocks(rawText);
   try {
-    return JSON.parse(trimmed);
+    return JSON.parse(cleaned);
   } catch {
-    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    const fenced = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
     if (fenced) {
       return JSON.parse(fenced[1].trim());
     }
-    throw new Error("Invalid JSON returned from Gemini");
+    // Extract first balanced-looking JSON object or array
+    const firstBrace = cleaned.indexOf("{");
+    const lastBrace = cleaned.lastIndexOf("}");
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+      } catch {
+        // fall through
+      }
+    }
+    const firstBracket = cleaned.indexOf("[");
+    const lastBracket = cleaned.lastIndexOf("]");
+    if (firstBracket !== -1 && lastBracket > firstBracket) {
+      return JSON.parse(cleaned.slice(firstBracket, lastBracket + 1));
+    }
+    throw new Error("Invalid JSON returned from model");
   }
 }
 
-async function callGeminiStructured<T>(
-  options: GeminiGenerateOptions
+function isReasoningModel(modelId: string): boolean {
+  return /reasoner|\br1\b|qwq|^o1(?:-|$)|^o3(?:-|$)|^o4(?:-|$)/i.test(modelId);
+}
+
+async function callOpenAiCompatibleStructured<T>(
+  options: StructuredLlmCallOptions
 ): Promise<T> {
+  const apiKey = (options.apiKey ?? "").replace(ZERO_WIDTH_REGEX, "").trim();
+  const model = (options.model ?? "").trim() || "deepseek-chat";
+
+  if (!apiKey) {
+    throw new GeminiServiceError(
+      "MISSING_API_KEY",
+      "未检测到所选厂商的 API Key。请点击右上角「客定 API」粘贴对应厂商密钥后重试。",
+      503
+    );
+  }
+
+  const endpoint = validateAndNormalizeOpenAiEndpoint(
+    options.baseUrl || "https://api.openai.com/v1"
+  );
+  const fetchFn = options.fetchImpl ?? fetch;
+
+  // OpenAI / DeepSeek / Qwen `json_object` mode strictly requires the word "JSON" in messages
+  const systemWithJsonContract = `${options.systemInstruction}\n\n请严格只输出符合要求的 JSON 格式结果（${options.jsonContractHint}），不要输出任何额外解释文字。`;
+
+  const reasoning = isReasoningModel(model);
+
+  const sendOnce = async (useJsonObjectFormat: boolean): Promise<Response> => {
+    const payload: Record<string, unknown> = {
+      model,
+      messages: [
+        { role: "system", content: systemWithJsonContract },
+        { role: "user", content: options.userPrompt },
+      ],
+    };
+    if (!reasoning && options.temperature !== undefined) {
+      payload.temperature = options.temperature;
+    }
+    if (options.maxTokens !== undefined) {
+      payload.max_tokens = options.maxTokens;
+    }
+    if (useJsonObjectFormat) {
+      payload.response_format = { type: "json_object" };
+    }
+
+    return fetchFn(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(payload),
+      redirect: "error",
+      signal: AbortSignal.timeout(35000),
+    });
+  };
+
+  let response: Response;
+  try {
+    response = await sendOnce(!reasoning);
+    // Fallback retry once without response_format if gateway returns HTTP 400 on json_object
+    if (!reasoning && response.status === 400) {
+      response = await sendOnce(false);
+    }
+  } catch (err) {
+    const msg =
+      err instanceof Error && err.name === "TimeoutError"
+        ? "请求大模型接口超时，请点击重试。"
+        : "连接大模型接口失败，请检查网络或代理地址后重试。";
+    throw new GeminiServiceError("UPSTREAM_ERROR", msg, 502);
+  }
+
+  if (!response.ok) {
+    let detail = "";
+    try {
+      const errJson = (await response.json()) as {
+        error?: { message?: string } | string;
+      };
+      if (typeof errJson?.error === "string") {
+        detail = errJson.error;
+      } else {
+        detail = errJson?.error?.message ?? "";
+      }
+    } catch {
+      // ignore
+    }
+
+    const friendly =
+      response.status === 401 || response.status === 403
+        ? "API 密钥无效、已过期或余额不足，请在「客定 API」中核对密钥。"
+        : response.status === 404
+          ? `未找到模型 "${model}" 或接口路径不匹配，请在「客定 API」中核对模型名。`
+          : response.status === 429
+            ? "API 请求频率或配额触达上限（429），请稍后重试。"
+            : `模型服务返回错误（HTTP ${response.status}）${detail ? `：${detail}` : ""}`;
+    throw new GeminiServiceError("UPSTREAM_ERROR", friendly, 502);
+  }
+
+  const data = (await response.json()) as {
+    choices?: Array<{
+      message?: { content?: string | null };
+    }>;
+  };
+
+  const content = (data.choices?.[0]?.message?.content ?? "").trim();
+  if (!content) {
+    throw new GeminiServiceError(
+      "UPSTREAM_ERROR",
+      "模型接口未返回有效内容，请重试。",
+      502
+    );
+  }
+
+  try {
+    return extractJsonObject(content) as T;
+  } catch {
+    throw new GeminiServiceError(
+      "UPSTREAM_ERROR",
+      "解析模型返回的 JSON 结构失败，请重试或切换推荐模型。",
+      502
+    );
+  }
+}
+
+async function callStructuredLlm<T>(
+  options: StructuredLlmCallOptions
+): Promise<T> {
+  if (options.provider === "openai-compatible") {
+    return callOpenAiCompatibleStructured<T>(options);
+  }
+
   const serverCfg = getServerGeminiConfig();
-  const apiKey = (options.apiKey ?? serverCfg.apiKey).trim();
+  const apiKey = (options.apiKey ?? serverCfg.apiKey)
+    .replace(ZERO_WIDTH_REGEX, "")
+    .trim();
   const model = (options.model ?? serverCfg.model).trim() || "gemini-2.5-flash";
 
   if (!apiKey) {
@@ -275,24 +643,34 @@ async function callGeminiStructured<T>(
 }
 
 export async function verifyGeminiConnection(input: {
+  provider?: LlmProviderType;
+  baseUrl?: string;
   apiKey: string;
   model?: string;
   fetchImpl?: typeof fetch;
-}): Promise<{ ok: true; model: string }> {
-  const key = input.apiKey.trim();
-  const model = (input.model ?? "gemini-2.5-flash").trim() || "gemini-2.5-flash";
+}): Promise<{ ok: true; model: string; provider: LlmProviderType }> {
+  const provider: LlmProviderType = input.provider ?? "gemini";
+  const key = input.apiKey.replace(ZERO_WIDTH_REGEX, "").trim();
+  const model =
+    (input.model ?? (provider === "gemini" ? "gemini-2.5-flash" : "deepseek-chat")).trim() ||
+    (provider === "gemini" ? "gemini-2.5-flash" : "deepseek-chat");
+
   if (!key) {
     throw new GeminiServiceError(
       "MISSING_API_KEY",
-      "请先输入你的 Gemini API Key 再测试连接。",
+      "请先输入你的 API Key 再测试连接。",
       400
     );
   }
 
-  await callGeminiStructured<{ status: string }>({
-    systemInstruction: "Return JSON {\"status\":\"ok\"}.",
-    userPrompt: "ping",
+  await callStructuredLlm<{ status: string }>({
+    provider,
+    baseUrl: input.baseUrl,
+    systemInstruction: 'Return JSON {"status":"ok"}.',
+    userPrompt: 'ping (respond in JSON: {"status":"ok"})',
+    jsonContractHint: '{"status": "ok"}',
     temperature: 0,
+    maxTokens: 64,
     responseSchema: {
       type: "OBJECT",
       properties: {
@@ -305,7 +683,7 @@ export async function verifyGeminiConnection(input: {
     fetchImpl: input.fetchImpl,
   });
 
-  return { ok: true, model };
+  return { ok: true, model, provider };
 }
 
 export interface TranslateSentenceInput {
@@ -319,6 +697,8 @@ export interface TranslateSentenceInput {
   domainPreset?: DomainPreset;
   customInstruction?: string;
   fetchImpl?: typeof fetch;
+  provider?: LlmProviderType;
+  baseUrl?: string;
   apiKey?: string;
   model?: string;
 }
@@ -377,10 +757,14 @@ export async function translateSentenceWithGemini(
     sourceText,
   ].join("\n");
 
-  const result = await callGeminiStructured<{ translation: string }>({
+  const result = await callStructuredLlm<{ translation: string }>({
+    provider: input.provider,
+    baseUrl: input.baseUrl,
     systemInstruction,
     userPrompt,
+    jsonContractHint: '{"translation": "译文字符串"}',
     temperature: 0.15,
+    maxTokens: 2048,
     responseSchema: {
       type: "OBJECT",
       properties: {
@@ -416,6 +800,8 @@ export interface RewriteSentenceInput {
   domainPreset?: DomainPreset;
   customInstruction?: string;
   fetchImpl?: typeof fetch;
+  provider?: LlmProviderType;
+  baseUrl?: string;
   apiKey?: string;
   model?: string;
 }
@@ -477,10 +863,14 @@ export async function rewriteSentenceWithGemini(
     .filter(Boolean)
     .join("\n");
 
-  const result = await callGeminiStructured<{ rewritten: string }>({
+  const result = await callStructuredLlm<{ rewritten: string }>({
+    provider: input.provider,
+    baseUrl: input.baseUrl,
     systemInstruction,
     userPrompt,
+    jsonContractHint: '{"rewritten": "改写后的单句字符串"}',
     temperature: 0.3,
+    maxTokens: 2048,
     responseSchema: {
       type: "OBJECT",
       properties: {
@@ -590,6 +980,8 @@ export function resolveTypoIssues(
 export async function checkTyposWithGemini(input: {
   items: TypoCheckPairInput[];
   fetchImpl?: typeof fetch;
+  provider?: LlmProviderType;
+  baseUrl?: string;
   apiKey?: string;
   model?: string;
 }): Promise<TypoIssue[]> {
@@ -619,10 +1011,17 @@ export async function checkTyposWithGemini(input: {
     2
   );
 
-  const result = await callGeminiStructured<{ issues: RawGeminiTypoItem[] }>({
+  const result = await callStructuredLlm<
+    { issues?: RawGeminiTypoItem[] } | RawGeminiTypoItem[]
+  >({
+    provider: input.provider,
+    baseUrl: input.baseUrl,
     systemInstruction,
     userPrompt,
+    jsonContractHint:
+      '{"issues": [{"pairId": "...", "lang": "en|zh", "original": "...", "suggestion": "...", "reason": "..."}]}',
     temperature: 0.1,
+    maxTokens: 4096,
     responseSchema: {
       type: "OBJECT",
       properties: {
@@ -648,5 +1047,11 @@ export async function checkTyposWithGemini(input: {
     model: input.model,
   });
 
-  return resolveTypoIssues(nonEmptyItems, result.issues ?? []);
+  const rawList: RawGeminiTypoItem[] = Array.isArray(result)
+    ? result
+    : Array.isArray(result?.issues)
+      ? result.issues
+      : [];
+
+  return resolveTypoIssues(nonEmptyItems, rawList);
 }

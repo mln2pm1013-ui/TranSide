@@ -1,7 +1,14 @@
 "use client";
 
 import React, { useMemo, useRef, useState } from "react";
-import type { Language, RewriteStyle, TypoIssue } from "@/lib/types";
+import {
+  REWRITE_STYLE_LABELS,
+  type Language,
+  type RewriteStyle,
+  type TypoIssue,
+} from "@/lib/types";
+
+export type CellSubmenuKind = "rewrite" | "more";
 
 export interface SentenceCellProps {
   pairId: string;
@@ -11,6 +18,12 @@ export interface SentenceCellProps {
   isFocusedCell: boolean;
   hasNextInBlock: boolean;
   canDeletePair: boolean;
+  openCellSubmenu: CellSubmenuKind | null;
+  onToggleCellSubmenu: (
+    pairId: string,
+    lang: Language,
+    submenu: CellSubmenuKind | null
+  ) => void;
   typoIssues: TypoIssue[];
   openTypoId: string | null;
   onOpenTypo: (issueId: string | null) => void;
@@ -32,6 +45,11 @@ export interface SentenceCellProps {
     committedText: string
   ) => void;
   onQuickRewrite: (pairId: string, lang: Language, style: RewriteStyle) => void;
+  onSplitPair: (
+    pairId: string,
+    lang: Language,
+    cursorOffset: number | null
+  ) => void;
   onCopySentence: (text: string, lang: Language) => void;
   onInsertPairAfter: (pairId: string) => void;
   onMergeWithNext: (pairId: string) => void;
@@ -101,6 +119,8 @@ export function SentenceCell({
   isFocusedCell,
   hasNextInBlock,
   canDeletePair,
+  openCellSubmenu,
+  onToggleCellSubmenu,
   typoIssues,
   openTypoId,
   onOpenTypo,
@@ -113,6 +133,7 @@ export function SentenceCell({
   onCompositionStartCell,
   onCompositionEndCell,
   onQuickRewrite,
+  onSplitPair,
   onCopySentence,
   onInsertPairAfter,
   onMergeWithNext,
@@ -197,6 +218,7 @@ export function SentenceCell({
 
       {showProofreadOverlay ? (
         <div
+          id={`proofread-${pairId}-${lang}`}
           className="sentence-rich-display prose-surface"
           data-testid={`proofread-${pairId}-${lang}`}
           tabIndex={0}
@@ -261,10 +283,22 @@ export function SentenceCell({
             onBlur={() => {
               isComposingRef.current = false;
               setIsEditingDirect(false);
+              onToggleCellSubmenu(pairId, lang, null);
               onBlurCell(pairId, lang);
+            }}
+            onKeyDown={(e) => {
+              if (
+                e.key === "Escape" &&
+                !isComposingRef.current &&
+                openCellSubmenu !== null
+              ) {
+                e.stopPropagation();
+                onToggleCellSubmenu(pairId, lang, null);
+              }
             }}
             onCompositionStart={() => {
               isComposingRef.current = true;
+              onToggleCellSubmenu(pairId, lang, null);
               onCompositionStartCell(pairId, lang);
             }}
             onCompositionEnd={(e) => {
@@ -272,6 +306,9 @@ export function SentenceCell({
               onCompositionEndCell(pairId, lang, e.currentTarget.value);
             }}
             onChange={(e) => {
+              if (openCellSubmenu !== null) {
+                onToggleCellSubmenu(pairId, lang, null);
+              }
               onEditText(
                 pairId,
                 lang,
@@ -287,81 +324,197 @@ export function SentenceCell({
         <div
           className="cell-quick-bar"
           aria-label="当前句快捷操作"
+          onMouseDown={(e) => e.preventDefault()}
           onClick={(e) => e.stopPropagation()}
         >
-          {hasText && (
+          {hasText ? (
             <>
+              <div className="cell-chip-anchor">
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-testid={`cell-rewrite-btn-${pairId}-${lang}`}
+                  aria-expanded={openCellSubmenu === "rewrite"}
+                  className="cell-chip-btn"
+                  title="就地生成同语种改写对比"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() =>
+                    onToggleCellSubmenu(
+                      pairId,
+                      lang,
+                      openCellSubmenu === "rewrite" ? null : "rewrite"
+                    )
+                  }
+                >
+                  改写 ▾
+                </button>
+                {openCellSubmenu === "rewrite" && (
+                  <div
+                    className="cell-inline-submenu cell-inline-submenu-left"
+                    role="menu"
+                    data-testid={`cell-rewrite-menu-${pairId}-${lang}`}
+                    onMouseDown={(e) => e.preventDefault()}
+                  >
+                    {(["natural", "concise", "formal"] as RewriteStyle[]).map(
+                      (st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          role="menuitem"
+                          tabIndex={-1}
+                          data-testid={`cell-rewrite-${st}-${pairId}-${lang}`}
+                          className="cell-submenu-item"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            onToggleCellSubmenu(pairId, lang, null);
+                            onQuickRewrite(pairId, lang, st);
+                          }}
+                        >
+                          {REWRITE_STYLE_LABELS[st]}
+                        </button>
+                      )
+                    )}
+                  </div>
+                )}
+              </div>
+
               <button
                 type="button"
+                tabIndex={-1}
+                data-testid={`split-pair-${pairId}-${lang}`}
                 className="cell-chip-btn"
-                title="就地生成更自然的改写对比"
+                title="按光标位置或句中标点拆分为两句"
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => onQuickRewrite(pairId, lang, "natural")}
+                onClick={() => {
+                  onToggleCellSubmenu(pairId, lang, null);
+                  const cursorOffset = textareaRef.current
+                    ? textareaRef.current.selectionStart
+                    : null;
+                  onSplitPair(pairId, lang, cursorOffset);
+                }}
               >
-                更自然
+                拆分
               </button>
+
               <button
                 type="button"
-                className="cell-chip-btn"
-                title="就地生成更简洁的改写对比"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => onQuickRewrite(pairId, lang, "concise")}
-              >
-                更简洁
-              </button>
-              <button
-                type="button"
-                className="cell-chip-btn"
-                title="就地生成更正式的改写对比"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => onQuickRewrite(pairId, lang, "formal")}
-              >
-                更正式
-              </button>
-              <button
-                type="button"
+                tabIndex={-1}
+                data-testid={`copy-sentence-${pairId}-${lang}`}
                 className="cell-chip-btn"
                 title="复制当前单句"
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => onCopySentence(text, lang)}
+                onClick={() => {
+                  onToggleCellSubmenu(pairId, lang, null);
+                  onCopySentence(text, lang);
+                }}
               >
                 复制
               </button>
+
+              <div className="cell-chip-anchor">
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-testid={`cell-more-btn-${pairId}-${lang}`}
+                  aria-label="更多句对结构操作"
+                  aria-expanded={openCellSubmenu === "more"}
+                  className="cell-chip-btn"
+                  title="插句、合并或删除"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() =>
+                    onToggleCellSubmenu(
+                      pairId,
+                      lang,
+                      openCellSubmenu === "more" ? null : "more"
+                    )
+                  }
+                >
+                  ⋯
+                </button>
+                {openCellSubmenu === "more" && (
+                  <div
+                    className="cell-inline-submenu cell-inline-submenu-right"
+                    role="menu"
+                    data-testid={`cell-more-menu-${pairId}-${lang}`}
+                    onMouseDown={(e) => e.preventDefault()}
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      tabIndex={-1}
+                      data-testid={`insert-after-${pairId}-${lang}`}
+                      className="cell-submenu-item"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        onToggleCellSubmenu(pairId, lang, null);
+                        onInsertPairAfter(pairId);
+                      }}
+                    >
+                      + 在下方插句
+                    </button>
+                    {hasNextInBlock && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        tabIndex={-1}
+                        data-testid={`merge-next-${pairId}-${lang}`}
+                        className="cell-submenu-item"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          onToggleCellSubmenu(pairId, lang, null);
+                          onMergeWithNext(pairId);
+                        }}
+                      >
+                        合并下一句
+                      </button>
+                    )}
+                    {canDeletePair && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        tabIndex={-1}
+                        data-testid={`delete-pair-${pairId}-${lang}`}
+                        className="cell-submenu-item cell-submenu-item-danger"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          onToggleCellSubmenu(pairId, lang, null);
+                          onDeletePair(pairId);
+                        }}
+                      >
+                        删除此句
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
             </>
-          )}
-          <button
-            type="button"
-            className="cell-chip-btn"
-            data-testid={`insert-after-${pairId}-${lang}`}
-            title="在当前句下方插入新句对"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => onInsertPairAfter(pairId)}
-          >
-            +插句
-          </button>
-          {hasNextInBlock && (
-            <button
-              type="button"
-              className="cell-chip-btn"
-              data-testid={`merge-next-${pairId}-${lang}`}
-              title="将当前句对与同段下一句对合并"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => onMergeWithNext(pairId)}
-            >
-              合并下句
-            </button>
-          )}
-          {canDeletePair && !hasText && (
-            <button
-              type="button"
-              className="cell-chip-btn"
-              data-testid={`delete-pair-${pairId}-${lang}`}
-              title="删除此空句对"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => onDeletePair(pairId)}
-            >
-              删除
-            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                tabIndex={-1}
+                className="cell-chip-btn"
+                data-testid={`insert-after-${pairId}-${lang}`}
+                title="在当前句下方插入新句对"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => onInsertPairAfter(pairId)}
+              >
+                +插句
+              </button>
+              {canDeletePair && (
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  className="cell-chip-btn cell-chip-btn-danger"
+                  data-testid={`delete-pair-${pairId}-${lang}`}
+                  title="删除此空句对"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => onDeletePair(pairId)}
+                >
+                  删除
+                </button>
+              )}
+            </>
           )}
         </div>
       )}

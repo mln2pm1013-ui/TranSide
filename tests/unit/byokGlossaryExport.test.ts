@@ -111,7 +111,7 @@ describe("BYOK headers, locked glossary, structural pair edits & bilingual .docx
     expect(zhBytes.byteLength).toBeGreaterThan(500);
     const parsedZhDoc = await parseDocxBytes(zhBytes, "zh-export.docx");
     expect(parsedZhDoc.blocks[0].type).toBe("heading-1");
-    expect(parsedZhDoc.blocks[0].pairs[0].en).toContain(
+    expect(parsedZhDoc.blocks[0].pairs[0].zh).toContain(
       "科研实践中的双语精准对照编辑"
     );
 

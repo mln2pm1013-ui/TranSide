@@ -2,14 +2,22 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  createBlankDocument,
   DocParseError,
-  parsePlainEnglishText,
+  parseBilingualInputText,
   parseUploadedFile,
 } from "@/lib/docParser";
 import {
   buildBilingualDocxBytes,
   buildChineseDocxBytes,
+  buildEnglishDocxBytes,
 } from "@/lib/docxBuilder";
+import {
+  clearDraftFromLocalStorage,
+  loadDraftFromLocalStorage,
+  saveDraftToLocalStorage,
+  shouldPersistDraftDocument,
+} from "@/lib/draftStorage";
 import {
   createInitialEditorState,
   directionForEditedLanguage,
@@ -23,10 +31,20 @@ import {
   computeDocumentStats,
   formatBilingualText,
   formatChineseOnly,
+  formatEnglishOnly,
 } from "@/lib/exportFormatter";
+import {
+  detectPairGlossaryMismatches,
+  formatGlossaryAsTsv,
+  type GlossaryMismatch,
+} from "@/lib/glossaryMatcher";
 import { createSampleDocument } from "@/lib/sampleDocument";
 import {
-  DOMAIN_PRESET_LABELS,
+  computeSafeSentenceSplit,
+  detectDominantLanguage,
+} from "@/lib/sentenceSplitter";
+import {
+  LLM_VENDOR_PRESETS,
   REWRITE_STYLE_LABELS,
   type ActiveSelection,
   type ApiErrorPayload,
@@ -35,24 +53,32 @@ import {
   type GlossaryEntry,
   type GlossaryTermPair,
   type Language,
+  type LlmVendorPreset,
   type RewriteStyle,
   type TranslationDirection,
   type TypoIssue,
 } from "@/lib/types";
 import { ApiSettingsModal } from "./ApiSettingsModal";
 import { GlossaryDrawer } from "./GlossaryDrawer";
+import type { CellSubmenuKind } from "./SentenceCell";
 import { SentencePairRow } from "./SentencePairRow";
 
 const DEBOUNCE_DELAY_MS = 700;
 const BATCH_CONCURRENCY = 2;
-const TYPO_BATCH_SIZE = 15;
+const TYPO_BATCH_SIZE_GEMINI = 15;
+const TYPO_BATCH_SIZE_OPENAI = 8;
+const DRAFT_SAVE_DEBOUNCE_MS = 1000;
+const DRAFT_SAVE_MAX_WAIT_MS = 5000;
 
 const STORAGE_KEY_SETTINGS = "transide_byok_settings_v2";
 const STORAGE_KEY_GLOSSARY = "transide_glossary_v2";
 
 const DEFAULT_CLIENT_SETTINGS: CustomClientSettings = {
+  provider: "gemini",
+  vendorPreset: "gemini",
   apiKey: "",
   model: "gemini-2.5-flash",
+  baseUrl: "",
   rememberInBrowser: false,
   domainPreset: "general",
   customInstruction: "",
@@ -70,6 +96,11 @@ Dr. Carter recorded 3.14 volts across the optical bridge, e.g. under low-tempera
 
 Every measurement counts. Careful bilingual review eliminates ambiguity before publication. Every measurement counts.`;
 
+const QUICK_DEMO_ZH_PASTE_TEXT = `# 低温传感标定纪要
+林博士在点火后 3.14 秒核查了采集日志（例如热电偶与光学探针的温漂曲线）。各项通道均保持稳定收敛。
+
+每一组数据都值得反复核验。双语逐句对齐能在定稿前消除细微歧义。`;
+
 export interface BilingualEditorAppProps {
   initialApiConfigured?: boolean;
   modelName?: string;
@@ -79,6 +110,13 @@ interface PairContextInfo {
   contextBefore?: string;
   contextAfter?: string;
   isHeading: boolean;
+}
+
+interface ToastPayload {
+  message: string;
+  actionLabel?: string;
+  onAction?: () => void;
+  durationMs: number;
 }
 
 function getPairContext(
@@ -103,6 +141,28 @@ function getPairContext(
     contextBefore: idx > 0 ? flat[idx - 1].text : undefined,
     contextAfter: idx + 1 < flat.length ? flat[idx + 1].text : undefined,
     isHeading: flat[idx].isHeading,
+  };
+}
+
+function countDocumentQueueProgress(doc: ExtendedBilingualDocument): {
+  total: number;
+  queued: number;
+  completed: number;
+} {
+  let total = 0;
+  let queued = 0;
+  for (const block of doc.blocks) {
+    for (const pair of block.pairs) {
+      total += 1;
+      if (pair.status === "queued") {
+        queued += 1;
+      }
+    }
+  }
+  return {
+    total,
+    queued,
+    completed: Math.max(0, total - queued),
   };
 }
 
@@ -131,10 +191,14 @@ export function BilingualEditorApp({
         ? "configured"
         : "missing"
   );
-  const [serverModelName, setServerModelName] =
-    useState<string>(initialModelName);
+  const serverApiStatusRef = useRef(serverApiStatus);
+  useEffect(() => {
+    serverApiStatusRef.current = serverApiStatus;
+  }, [serverApiStatus]);
 
-  // V2 Custom BYOK & Domain Preferences
+  const [, setServerModelName] = useState<string>(initialModelName);
+
+  // Custom Multi-Provider BYOK & Domain Preferences
   const [clientSettings, setClientSettings] = useState<CustomClientSettings>(
     DEFAULT_CLIENT_SETTINGS
   );
@@ -143,40 +207,216 @@ export function BilingualEditorApp({
   const [isSettingsModalOpen, setIsSettingsModalOpen] =
     useState<boolean>(false);
 
-  // V2 Terminology Glossary
+  // Terminology Glossary & Ignored Mismatches per pair
   const [glossaryEntries, setGlossaryEntries] = useState<GlossaryEntry[]>([]);
   const glossaryRef = useRef<GlossaryEntry[]>(glossaryEntries);
   const [isGlossaryOpen, setIsGlossaryOpen] = useState<boolean>(false);
+  const [ignoredGlossaryByPair, setIgnoredGlossaryByPair] = useState<
+    Record<string, string[]>
+  >({});
 
-  // V2 Search & Filter
+  // Search & Filter
   const [isSearchOpen, setIsSearchOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [onlyIssuesFilter, setOnlyIssuesFilter] = useState<boolean>(false);
 
+  // Inline Document Title Rename
+  const [isEditingTitle, setIsEditingTitle] = useState<boolean>(false);
+  const [titleDraft, setTitleDraft] = useState<string>("");
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Draft Auto-Save Indicator
+  const [hasAutoSavedDraft, setHasAutoSavedDraft] = useState<boolean>(false);
+  const draftHydratedRef = useRef<boolean>(false);
+  const draftDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+  const draftMaxWaitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
+  const quotaWarnedRef = useRef<boolean>(false);
+
   const hasUserByokKey = clientSettings.apiKey.trim().length > 0;
   const effectiveApiReady =
-    hasUserByokKey || serverApiStatus === "configured";
-  const effectiveModelName =
-    clientSettings.model.trim() || serverModelName || "gemini-2.5-flash";
+    clientSettings.provider === "openai-compatible"
+      ? hasUserByokKey
+      : hasUserByokKey || serverApiStatus === "configured";
 
   const [isConfigBannerCollapsed, setIsConfigBannerCollapsed] =
     useState<boolean>(false);
   const [showSetupSteps, setShowSetupSteps] = useState<boolean>(false);
 
-  // Hydrate opt-in localStorage settings & glossary asynchronously after mount
+  const [missingKeyAlert, setMissingKeyAlert] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [toolbarHint, setToolbarHint] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastPayload | null>(null);
+
+  const [isPasteOpen, setIsPasteOpen] = useState<boolean>(false);
+  const [pasteText, setPasteText] = useState<string>("");
+  const [manualPasteLang, setManualPasteLang] = useState<Language | null>(null);
+  const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
+  const [layoutMode, setLayoutMode] = useState<"side-by-side" | "stacked">(
+    "side-by-side"
+  );
+
+  const [editingCell, setEditingCell] = useState<ActiveSelection | null>(null);
+  const [selectedTarget, setSelectedTarget] = useState<ActiveSelection | null>(
+    null
+  );
+
+  // Global dropdown mutex across toolbar menus & inline cell submenus
+  const [isRewriteMenuOpen, setIsRewriteMenuOpen] = useState<boolean>(false);
+  const [isExportMenuOpen, setIsExportMenuOpen] = useState<boolean>(false);
+  const [activeCellSubmenuKey, setActiveCellSubmenuKey] = useState<
+    string | null
+  >(null);
+  const [openTypoId, setOpenTypoId] = useState<string | null>(null);
+
+  const [batchProgress, setBatchProgress] = useState<{
+    running: boolean;
+    paused: boolean;
+    completed: number;
+    total: number;
+  }>({ running: false, paused: false, completed: 0, total: 0 });
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const rewriteMenuRef = useRef<HTMLDivElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const dragDepthRef = useRef<number>(0);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const toastHoveredRef = useRef<boolean>(false);
+  const requestCounterRef = useRef<number>(100);
+  const pairUidCounterRef = useRef<number>(1);
+  const batchGenerationRef = useRef<number>(0);
+  const batchPausedRef = useRef<boolean>(false);
+  const batchRunnerActiveRef = useRef<boolean>(false);
+  const typoCheckGenRef = useRef<number>(0);
+  const debounceTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
+    new Map()
+  );
+
+  const closeAllDropdowns = useCallback(() => {
+    setIsRewriteMenuOpen(false);
+    setIsExportMenuOpen(false);
+    setActiveCellSubmenuKey(null);
+  }, []);
+
+  const handleToggleCellSubmenu = useCallback(
+    (pairId: string, lang: Language, submenu: CellSubmenuKind | null) => {
+      setIsRewriteMenuOpen(false);
+      setIsExportMenuOpen(false);
+      if (submenu === null) {
+        setActiveCellSubmenuKey((prev) =>
+          prev && prev.startsWith(`${pairId}:${lang}:`) ? null : prev
+        );
+      } else {
+        setActiveCellSubmenuKey(`${pairId}:${lang}:${submenu}`);
+      }
+    },
+    []
+  );
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    toastHoveredRef.current = false;
+    setToast(null);
+  }, []);
+
+  const scheduleToastDismiss = useCallback((ms: number) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = setTimeout(() => {
+      if (!toastHoveredRef.current) {
+        setToast(null);
+        toastTimerRef.current = null;
+      }
+    }, ms);
+  }, []);
+
+  const showToast = useCallback(
+    (
+      message: string,
+      action?: { label: string; onAction: () => void; durationMs?: number }
+    ) => {
+      const durationMs = action?.durationMs ?? (action ? 5500 : 2400);
+      toastHoveredRef.current = false;
+      setToast({
+        message,
+        actionLabel: action?.label,
+        onAction: action?.onAction,
+        durationMs,
+      });
+      scheduleToastDismiss(durationMs);
+    },
+    [scheduleToastDismiss]
+  );
+
+  const cancelPendingDraftSaveTimers = useCallback(() => {
+    if (draftDebounceTimerRef.current) {
+      clearTimeout(draftDebounceTimerRef.current);
+      draftDebounceTimerRef.current = null;
+    }
+    if (draftMaxWaitTimerRef.current) {
+      clearTimeout(draftMaxWaitTimerRef.current);
+      draftMaxWaitTimerRef.current = null;
+    }
+  }, []);
+
+  const flushDraftSaveNow = useCallback(() => {
+    cancelPendingDraftSaveTimers();
+    if (!draftHydratedRef.current) return;
+
+    const currentDoc = stateRef.current.document;
+    if (!shouldPersistDraftDocument(currentDoc)) {
+      clearDraftFromLocalStorage();
+      setHasAutoSavedDraft(false);
+      return;
+    }
+
+    const res = saveDraftToLocalStorage(currentDoc);
+    if (res.saved) {
+      setHasAutoSavedDraft(true);
+    } else if (res.quotaExceeded && !quotaWarnedRef.current) {
+      quotaWarnedRef.current = true;
+      showToast("浏览器本地存储空间已满，请及时通过「导出」备份文稿");
+    }
+  }, [cancelPendingDraftSaveTimers, showToast]);
+
+  // Hydrate opt-in localStorage settings, glossary, and workspace draft asynchronously after mount
   useEffect(() => {
     queueMicrotask(() => {
       try {
         const rawSettings = window.localStorage.getItem(STORAGE_KEY_SETTINGS);
         if (rawSettings) {
-          const parsed = JSON.parse(rawSettings) as Partial<CustomClientSettings>;
+          const parsed = JSON.parse(
+            rawSettings
+          ) as Partial<CustomClientSettings>;
           if (parsed && parsed.rememberInBrowser) {
+            const rawVendor = parsed.vendorPreset;
+            const validVendor: LlmVendorPreset =
+              rawVendor && rawVendor in LLM_VENDOR_PRESETS
+                ? rawVendor
+                : "gemini";
+            const presetMeta = LLM_VENDOR_PRESETS[validVendor];
             const hydrated: CustomClientSettings = {
+              provider:
+                parsed.provider === "openai-compatible"
+                  ? "openai-compatible"
+                  : presetMeta.provider,
+              vendorPreset: validVendor,
               apiKey: typeof parsed.apiKey === "string" ? parsed.apiKey : "",
               model:
                 typeof parsed.model === "string" && parsed.model.trim()
-                  ? parsed.model
-                  : "gemini-2.5-flash",
+                  ? parsed.model.trim()
+                  : presetMeta.models[0].id,
+              baseUrl:
+                typeof parsed.baseUrl === "string"
+                  ? parsed.baseUrl
+                  : presetMeta.defaultBaseUrl,
               rememberInBrowser: true,
               domainPreset:
                 parsed.domainPreset === "academic" ||
@@ -203,11 +443,68 @@ export function BilingualEditorApp({
             setGlossaryEntries(parsedG);
           }
         }
+
+        const savedDraft = loadDraftFromLocalStorage();
+        draftHydratedRef.current = true;
+        if (savedDraft) {
+          const next = dispatch({
+            type: "HYDRATE_DRAFT_DOCUMENT",
+            document: savedDraft,
+          });
+          setHasAutoSavedDraft(true);
+          const snap = countDocumentQueueProgress(next.document);
+          if (snap.queued > 0) {
+            // Always enter paused queue state on reload so draft hydration never auto-fires requests
+            batchPausedRef.current = true;
+            setBatchProgress({
+              running: false,
+              paused: true,
+              completed: snap.completed,
+              total: snap.total,
+            });
+          }
+          showToast("已自动恢复上次未完成的文稿");
+        }
       } catch {
-        // ignore storage errors in restricted environments
+        draftHydratedRef.current = true;
       }
     });
-  }, []);
+  }, [dispatch, showToast]);
+
+  // Debounce (1000ms) + maxWait (5000ms) + pagehide workspace draft auto-save
+  useEffect(() => {
+    if (!draftHydratedRef.current) return;
+
+    if (!shouldPersistDraftDocument(state.document)) {
+      cancelPendingDraftSaveTimers();
+      clearDraftFromLocalStorage();
+      queueMicrotask(() => setHasAutoSavedDraft(false));
+      return;
+    }
+
+    if (draftDebounceTimerRef.current) {
+      clearTimeout(draftDebounceTimerRef.current);
+    }
+    draftDebounceTimerRef.current = setTimeout(() => {
+      flushDraftSaveNow();
+    }, DRAFT_SAVE_DEBOUNCE_MS);
+
+    if (draftMaxWaitTimerRef.current === null) {
+      draftMaxWaitTimerRef.current = setTimeout(() => {
+        flushDraftSaveNow();
+      }, DRAFT_SAVE_MAX_WAIT_MS);
+    }
+  }, [cancelPendingDraftSaveTimers, flushDraftSaveNow, state.document]);
+
+  useEffect(() => {
+    const handlePageHide = () => {
+      flushDraftSaveNow();
+    };
+    window.addEventListener("pagehide", handlePageHide);
+    return () => {
+      window.removeEventListener("pagehide", handlePageHide);
+    };
+  }, [flushDraftSaveNow]);
 
   useEffect(() => {
     if (initialApiConfigured !== undefined) return;
@@ -227,66 +524,35 @@ export function BilingualEditorApp({
     };
   }, [initialApiConfigured]);
 
-  const [missingKeyAlert, setMissingKeyAlert] = useState<string | null>(null);
-  const [importError, setImportError] = useState<string | null>(null);
-  const [toolbarHint, setToolbarHint] = useState<string | null>(null);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
-
-  const [isPasteOpen, setIsPasteOpen] = useState<boolean>(false);
-  const [pasteText, setPasteText] = useState<string>("");
-  const [isDraggingFile, setIsDraggingFile] = useState<boolean>(false);
-  const [layoutMode, setLayoutMode] = useState<"side-by-side" | "stacked">(
-    "side-by-side"
-  );
-
-  const [editingCell, setEditingCell] = useState<ActiveSelection | null>(null);
-  const [selectedTarget, setSelectedTarget] = useState<ActiveSelection | null>(
-    null
-  );
-
-  const [isRewriteMenuOpen, setIsRewriteMenuOpen] = useState<boolean>(false);
-  const [isExportMenuOpen, setIsExportMenuOpen] = useState<boolean>(false);
-  const [openTypoId, setOpenTypoId] = useState<string | null>(null);
-
-  const [batchProgress, setBatchProgress] = useState<{
-    running: boolean;
-    completed: number;
-    total: number;
-  }>({ running: false, completed: 0, total: 0 });
-
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const rewriteMenuRef = useRef<HTMLDivElement | null>(null);
-  const exportMenuRef = useRef<HTMLDivElement | null>(null);
-  const dragDepthRef = useRef<number>(0);
-  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const requestCounterRef = useRef<number>(100);
-  const pairUidCounterRef = useRef<number>(1);
-  const batchGenerationRef = useRef<number>(0);
-  const debounceTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
-    new Map()
-  );
-
-  const showToast = useCallback((msg: string) => {
-    setToastMessage(msg);
-    if (toastTimerRef.current) {
-      clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = setTimeout(() => {
-      setToastMessage(null);
-      toastTimerRef.current = null;
-    }, 2400);
-  }, []);
-
   const buildRequestAuthHeaders = useCallback((): Record<string, string> => {
     const cfg = clientSettingsRef.current;
+    const cleanAscii = (val: string) =>
+      val.replace(/[\u200B-\u200D\uFEFF\u3000]/g, "").trim();
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
+      "x-user-llm-provider": cfg.provider,
     };
-    if (cfg.apiKey.trim()) {
-      headers["x-user-gemini-key"] = cfg.apiKey.trim();
+    const trimmedKey = cleanAscii(cfg.apiKey);
+    const trimmedModel = cleanAscii(cfg.model);
+    const trimmedUrl = cleanAscii(cfg.baseUrl);
+    if (trimmedKey && /^[\x20-\x7E]*$/.test(trimmedKey)) {
+      headers["x-user-api-key"] = trimmedKey;
+      if (cfg.provider === "gemini") {
+        headers["x-user-gemini-key"] = trimmedKey;
+      }
     }
-    if (cfg.model.trim()) {
-      headers["x-user-gemini-model"] = cfg.model.trim();
+    if (trimmedModel && /^[\x20-\x7E]*$/.test(trimmedModel)) {
+      headers["x-user-model"] = trimmedModel;
+      if (cfg.provider === "gemini") {
+        headers["x-user-gemini-model"] = trimmedModel;
+      }
+    }
+    if (
+      cfg.provider === "openai-compatible" &&
+      trimmedUrl &&
+      /^[\x20-\x7E]*$/.test(trimmedUrl)
+    ) {
+      headers["x-user-base-url"] = trimmedUrl;
     }
     return headers;
   }, []);
@@ -315,32 +581,43 @@ export function BilingualEditorApp({
   useEffect(() => {
     return () => {
       clearAllDebounceTimers();
+      cancelPendingDraftSaveTimers();
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
-  }, [clearAllDebounceTimers]);
+  }, [cancelPendingDraftSaveTimers, clearAllDebounceTimers]);
 
   // Close dropdowns on outside click
   useEffect(() => {
-    if (!isRewriteMenuOpen && !isExportMenuOpen) return;
+    if (!isRewriteMenuOpen && !isExportMenuOpen && !activeCellSubmenuKey) {
+      return;
+    }
     const handleOutside = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
       if (
         isRewriteMenuOpen &&
         rewriteMenuRef.current &&
-        !rewriteMenuRef.current.contains(e.target as Node)
+        !rewriteMenuRef.current.contains(target)
       ) {
         setIsRewriteMenuOpen(false);
       }
       if (
         isExportMenuOpen &&
         exportMenuRef.current &&
-        !exportMenuRef.current.contains(e.target as Node)
+        !exportMenuRef.current.contains(target)
       ) {
         setIsExportMenuOpen(false);
+      }
+      if (
+        activeCellSubmenuKey &&
+        target &&
+        !target.closest(".cell-quick-bar")
+      ) {
+        setActiveCellSubmenuKey(null);
       }
     };
     document.addEventListener("mousedown", handleOutside);
     return () => document.removeEventListener("mousedown", handleOutside);
-  }, [isRewriteMenuOpen, isExportMenuOpen]);
+  }, [activeCellSubmenuKey, isExportMenuOpen, isRewriteMenuOpen]);
 
   const sendTranslationHttpRequest = useCallback(
     async (params: {
@@ -400,13 +677,16 @@ export function BilingualEditorApp({
           }
 
           if (payload.code === "MISSING_API_KEY" || res.status === 503) {
-            if (!clientSettingsRef.current.apiKey.trim()) {
+            if (
+              clientSettingsRef.current.provider === "gemini" &&
+              !clientSettingsRef.current.apiKey.trim()
+            ) {
               setServerApiStatus("missing");
             }
             setIsConfigBannerCollapsed(false);
             setMissingKeyAlert(
               payload.error ||
-                "未检测到可用密钥。可点击右上角「客定 API」填入你自己的免费 Gemini API Key。"
+                "未检测到可用密钥。可点击右上角「客定 API」填入你自己的 API Key。"
             );
             dispatch({
               type: "FAIL_TRANSLATION",
@@ -431,7 +711,10 @@ export function BilingualEditorApp({
         }
 
         const data = (await res.json()) as { translation: string };
-        if (!clientSettingsRef.current.apiKey.trim()) {
+        if (
+          clientSettingsRef.current.provider === "gemini" &&
+          !clientSettingsRef.current.apiKey.trim()
+        ) {
           setServerApiStatus("configured");
         }
         setMissingKeyAlert(null);
@@ -511,126 +794,340 @@ export function BilingualEditorApp({
     [clearPairDebounce, triggerPairTranslation]
   );
 
-  const startBatchTranslationQueue = useCallback(
-    async (importedDoc: BilingualDocument) => {
-      const generation = ++batchGenerationRef.current;
-      const pairIds: string[] = [];
-      for (const block of importedDoc.blocks) {
-        for (const pair of block.pairs) {
-          pairIds.push(pair.id);
-        }
-      }
-
-      const total = pairIds.length;
-      if (total === 0) {
-        setBatchProgress({ running: false, completed: 0, total: 0 });
+  /**
+   * Deadlock-free outer-while batch queue runner:
+   * Supports bidirectional `pair.activeDirection` (`en-to-zh` or `zh-to-en`),
+   * mid-flight Pause -> Fast-Resume without swallowed signals, and gentle pause on missing key.
+   */
+  const runOrResumeBatchQueue = useCallback(
+    async (expectedGeneration?: number) => {
+      const generation = expectedGeneration ?? batchGenerationRef.current;
+      if (batchRunnerActiveRef.current) {
         return;
       }
+      batchRunnerActiveRef.current = true;
 
-      setBatchProgress({ running: true, completed: 0, total });
-
-      let nextIndex = 0;
-      let completedCount = 0;
-      let haltedByMissingKey = false;
-
-      const worker = async () => {
+      try {
         while (
-          !haltedByMissingKey &&
+          !batchPausedRef.current &&
           batchGenerationRef.current === generation
         ) {
-          const currentIdx = nextIndex;
-          nextIndex += 1;
-          if (currentIdx >= pairIds.length) break;
+          const queuedItems: Array<{
+            id: string;
+            dir: TranslationDirection;
+          }> = [];
+          let totalCount = 0;
 
-          const pairId = pairIds[currentIdx];
-          const livePair = findPairInDocument(
-            stateRef.current.document,
-            pairId
-          );
-          if (!livePair || livePair.status !== "queued") {
-            completedCount += 1;
-            if (batchGenerationRef.current === generation) {
-              setBatchProgress({
-                running: completedCount < total,
-                completed: completedCount,
-                total,
-              });
+          for (const block of stateRef.current.document.blocks) {
+            for (const pair of block.pairs) {
+              totalCount += 1;
+              if (pair.status === "queued") {
+                queuedItems.push({
+                  id: pair.id,
+                  dir:
+                    pair.activeDirection ??
+                    (pair.zh.trim() && !pair.en.trim()
+                      ? "zh-to-en"
+                      : "en-to-zh"),
+                });
+              }
             }
-            continue;
           }
 
-          const outcome = await triggerPairTranslation(
-            pairId,
-            "en-to-zh",
-            false
-          );
-
-          if (batchGenerationRef.current !== generation) return;
-
-          if (outcome.missingKey) {
-            haltedByMissingKey = true;
-            dispatch({
-              type: "MARK_QUEUED_MISSING_KEY",
-              errorMessage:
-                "未配置 GEMINI_API_KEY，可点击右上角「客定 API」填入密钥后重试。",
-            });
+          if (queuedItems.length === 0) {
             setBatchProgress({
               running: false,
-              completed: completedCount,
-              total,
+              paused: false,
+              completed: totalCount,
+              total: totalCount,
             });
-            return;
+            break;
           }
 
-          completedCount += 1;
           setBatchProgress({
-            running: completedCount < total,
-            completed: completedCount,
-            total,
+            running: true,
+            paused: false,
+            completed: totalCount - queuedItems.length,
+            total: totalCount,
+          });
+
+          let nextIdx = 0;
+          let hitMissingKey = false;
+
+          const worker = async () => {
+            while (
+              !batchPausedRef.current &&
+              !hitMissingKey &&
+              batchGenerationRef.current === generation
+            ) {
+              const currentIdx = nextIdx++;
+              if (currentIdx >= queuedItems.length) break;
+              const item = queuedItems[currentIdx];
+
+              const livePair = findPairInDocument(
+                stateRef.current.document,
+                item.id
+              );
+              if (!livePair || livePair.status !== "queued") {
+                continue;
+              }
+
+              const outcome = await triggerPairTranslation(
+                item.id,
+                livePair.activeDirection ?? item.dir,
+                false
+              );
+
+              if (batchGenerationRef.current !== generation) return;
+
+              if (outcome.missingKey) {
+                hitMissingKey = true;
+                batchPausedRef.current = true;
+                return;
+              }
+
+              const snap = countDocumentQueueProgress(
+                stateRef.current.document
+              );
+              if (batchGenerationRef.current === generation) {
+                setBatchProgress({
+                  running: !batchPausedRef.current && snap.queued > 0,
+                  paused: batchPausedRef.current && snap.queued > 0,
+                  completed: snap.completed,
+                  total: snap.total,
+                });
+              }
+            }
+          };
+
+          const workerCount = Math.min(BATCH_CONCURRENCY, queuedItems.length);
+          await Promise.all(
+            Array.from({ length: workerCount }, () => worker())
+          );
+
+          if (hitMissingKey) {
+            const snap = countDocumentQueueProgress(stateRef.current.document);
+            setBatchProgress({
+              running: false,
+              paused: snap.queued > 0,
+              completed: snap.completed,
+              total: snap.total,
+            });
+            break;
+          }
+        }
+      } finally {
+        batchRunnerActiveRef.current = false;
+        if (batchGenerationRef.current === generation) {
+          const snap = countDocumentQueueProgress(stateRef.current.document);
+          setBatchProgress({
+            running: false,
+            paused: batchPausedRef.current && snap.queued > 0,
+            completed: snap.completed,
+            total: snap.total,
           });
         }
-      };
-
-      const workerCount = Math.min(BATCH_CONCURRENCY, pairIds.length);
-      await Promise.all(Array.from({ length: workerCount }, () => worker()));
-
-      if (batchGenerationRef.current === generation && !haltedByMissingKey) {
-        setBatchProgress({ running: false, completed: total, total });
       }
     },
-    [dispatch, triggerPairTranslation]
+    [triggerPairTranslation]
   );
+
+  const handlePauseBatchQueue = useCallback(() => {
+    batchPausedRef.current = true;
+    const snap = countDocumentQueueProgress(stateRef.current.document);
+    setBatchProgress({
+      running: false,
+      paused: snap.queued > 0,
+      completed: snap.completed,
+      total: snap.total,
+    });
+  }, []);
+
+  const handleResumeBatchQueue = useCallback(() => {
+    const cfg = clientSettingsRef.current;
+    const knownNoKey =
+      cfg.provider === "openai-compatible"
+        ? !cfg.apiKey.trim()
+        : !cfg.apiKey.trim() && serverApiStatusRef.current === "missing";
+
+    if (knownNoKey) {
+      setIsSettingsModalOpen(true);
+      showToast("请先填入可用的 API Key，保存后会自动继续分批翻译");
+      return;
+    }
+
+    batchPausedRef.current = false;
+    const snap = countDocumentQueueProgress(stateRef.current.document);
+    if (snap.queued === 0) {
+      setBatchProgress({
+        running: false,
+        paused: false,
+        completed: snap.total,
+        total: snap.total,
+      });
+      return;
+    }
+    setBatchProgress({
+      running: true,
+      paused: false,
+      completed: snap.completed,
+      total: snap.total,
+    });
+    void runOrResumeBatchQueue(batchGenerationRef.current);
+  }, [runOrResumeBatchQueue, showToast]);
 
   const loadImportedDocument = useCallback(
     (doc: BilingualDocument) => {
       clearAllDebounceTimers();
+      typoCheckGenRef.current += 1;
+      const gen = ++batchGenerationRef.current;
       setImportError(null);
       setToolbarHint(null);
       setOpenTypoId(null);
-      setIsRewriteMenuOpen(false);
-      setIsExportMenuOpen(false);
+      closeAllDropdowns();
+      setIsEditingTitle(false);
       setEditingCell(null);
       setSelectedTarget(null);
-      dispatch({ type: "LOAD_DOCUMENT", document: doc });
-      void startBatchTranslationQueue(doc);
+      setIgnoredGlossaryByPair({});
+
+      const nextState = dispatch({ type: "LOAD_DOCUMENT", document: doc });
+      const snap = countDocumentQueueProgress(nextState.document);
+
+      // When known to have no API key, enter paused queue state instead of firing failing 503 requests
+      const cfg = clientSettingsRef.current;
+      const knownNoKey =
+        cfg.provider === "openai-compatible"
+          ? !cfg.apiKey.trim()
+          : !cfg.apiKey.trim() && serverApiStatusRef.current === "missing";
+
+      if (knownNoKey && snap.queued > 0) {
+        batchPausedRef.current = true;
+        setBatchProgress({
+          running: false,
+          paused: true,
+          completed: snap.completed,
+          total: snap.total,
+        });
+        return;
+      }
+
+      batchPausedRef.current = false;
+      void runOrResumeBatchQueue(gen);
     },
-    [clearAllDebounceTimers, dispatch, startBatchTranslationQueue]
+    [clearAllDebounceTimers, closeAllDropdowns, dispatch, runOrResumeBatchQueue]
   );
+
+  // --- Undo / Redo ---
+
+  const handleUndo = useCallback(() => {
+    if (stateRef.current.past.length === 0) return;
+    clearAllDebounceTimers();
+    closeAllDropdowns();
+    setOpenTypoId(null);
+    dispatch({ type: "UNDO" });
+  }, [clearAllDebounceTimers, closeAllDropdowns, dispatch]);
+
+  const handleRedo = useCallback(() => {
+    if (stateRef.current.future.length === 0) return;
+    clearAllDebounceTimers();
+    closeAllDropdowns();
+    setOpenTypoId(null);
+    dispatch({ type: "REDO" });
+  }, [clearAllDebounceTimers, closeAllDropdowns, dispatch]);
 
   const handleRestoreSample = useCallback(() => {
     clearAllDebounceTimers();
+    cancelPendingDraftSaveTimers();
+    clearDraftFromLocalStorage();
+    setHasAutoSavedDraft(false);
+    typoCheckGenRef.current += 1;
     batchGenerationRef.current += 1;
-    setBatchProgress({ running: false, completed: 0, total: 0 });
+    batchPausedRef.current = false;
+    setBatchProgress({ running: false, paused: false, completed: 0, total: 0 });
     setImportError(null);
     setToolbarHint(null);
     setOpenTypoId(null);
+    closeAllDropdowns();
+    setIsEditingTitle(false);
     setEditingCell(null);
     setSelectedTarget(null);
+    setIgnoredGlossaryByPair({});
     dispatch({ type: "LOAD_DOCUMENT", document: createSampleDocument() });
     showToast("已恢复内置双语示例文稿");
-  }, [clearAllDebounceTimers, dispatch, showToast]);
+  }, [
+    cancelPendingDraftSaveTimers,
+    clearAllDebounceTimers,
+    closeAllDropdowns,
+    dispatch,
+    showToast,
+  ]);
 
-  // --- V2 BYOK Settings & Glossary Handlers ---
+  const handleNewBlankDocument = useCallback(() => {
+    clearAllDebounceTimers();
+    cancelPendingDraftSaveTimers();
+    clearDraftFromLocalStorage();
+    setHasAutoSavedDraft(false);
+    typoCheckGenRef.current += 1;
+    batchGenerationRef.current += 1;
+    batchPausedRef.current = false;
+    setBatchProgress({ running: false, paused: false, completed: 0, total: 0 });
+    setImportError(null);
+    setToolbarHint(null);
+    setOpenTypoId(null);
+    closeAllDropdowns();
+    setIsEditingTitle(false);
+    setIgnoredGlossaryByPair({});
+
+    const blankDoc = createBlankDocument();
+    const firstPairId = blankDoc.blocks[0].pairs[0].id;
+    dispatch({ type: "REPLACE_DOCUMENT_WITH_HISTORY", document: blankDoc });
+
+    requestAnimationFrame(() => {
+      const el = document.getElementById(
+        `input-${firstPairId}-en`
+      ) as HTMLTextAreaElement | null;
+      el?.focus();
+    });
+
+    showToast("已新建空白双语文稿（可在左侧写英文或右侧写中文）", {
+      label: "撤销",
+      onAction: () => {
+        handleUndo();
+        dismissToast();
+      },
+    });
+  }, [
+    cancelPendingDraftSaveTimers,
+    clearAllDebounceTimers,
+    closeAllDropdowns,
+    dismissToast,
+    dispatch,
+    handleUndo,
+    showToast,
+  ]);
+
+  // --- Inline Document Title Rename ---
+
+  const startEditingTitle = useCallback(() => {
+    setTitleDraft(stateRef.current.document.title);
+    setIsEditingTitle(true);
+    requestAnimationFrame(() => {
+      titleInputRef.current?.focus();
+      titleInputRef.current?.select();
+    });
+  }, []);
+
+  const commitTitleRename = useCallback(() => {
+    setIsEditingTitle(false);
+    const trimmed = titleDraft.replace(/\s+/g, " ").trim();
+    if (!trimmed || trimmed === stateRef.current.document.title) {
+      return;
+    }
+    dispatch({ type: "RENAME_DOCUMENT_TITLE", title: trimmed });
+    showToast(`文稿已重命名为《${trimmed}》`);
+  }, [dispatch, showToast, titleDraft]);
+
+  // --- Multi-Provider BYOK Settings & Glossary Handlers ---
 
   const handleRetryAllFailed = useCallback(async () => {
     const failedPairs: Array<{ id: string; dir: TranslationDirection }> = [];
@@ -671,19 +1168,33 @@ export function BilingualEditorApp({
 
       if (next.apiKey.trim()) {
         setMissingKeyAlert(null);
-        showToast("已启用你的客定 API 设置");
-        // Automatically retry any pending missing_key rows!
+        const vendorLabel =
+          LLM_VENDOR_PRESETS[next.vendorPreset]?.shortLabel ?? "客定";
+        showToast(`已启用你的 ${vendorLabel} API 设置`);
+
         const hasPendingMissing = stateRef.current.document.blocks.some((b) =>
           b.pairs.some((p) => p.status === "missing_key")
         );
         if (hasPendingMissing) {
           void handleRetryAllFailed();
         }
+
+        const snap = countDocumentQueueProgress(stateRef.current.document);
+        if (snap.queued > 0 && batchPausedRef.current) {
+          batchPausedRef.current = false;
+          setBatchProgress({
+            running: true,
+            paused: false,
+            completed: snap.completed,
+            total: snap.total,
+          });
+          void runOrResumeBatchQueue(batchGenerationRef.current);
+        }
       } else {
         showToast("已更新翻译偏好设置");
       }
     },
-    [handleRetryAllFailed, showToast]
+    [handleRetryAllFailed, runOrResumeBatchQueue, showToast]
   );
 
   const handleClearByokKey = useCallback(() => {
@@ -738,6 +1249,55 @@ export function BilingualEditorApp({
     [persistGlossary, showToast]
   );
 
+  const handleBulkImportGlossary = useCallback(
+    (pairs: GlossaryTermPair[]) => {
+      if (pairs.length === 0) return;
+      const byLower = new Map<string, GlossaryEntry>();
+      for (const existing of glossaryRef.current) {
+        byLower.set(existing.en.toLowerCase(), existing);
+      }
+      let seq = glossaryRef.current.length + 1;
+      for (const p of pairs) {
+        const key = p.en.toLowerCase();
+        const prev = byLower.get(key);
+        if (prev) {
+          byLower.set(key, { ...prev, en: p.en, zh: p.zh, enabled: true });
+        } else {
+          byLower.set(key, {
+            id: `gl-bulk-${Date.now().toString(36)}-${seq++}`,
+            en: p.en,
+            zh: p.zh,
+            enabled: true,
+          });
+        }
+      }
+      const merged = Array.from(byLower.values()).slice(0, 500);
+      persistGlossary(merged);
+      showToast(`已批量导入并启用 ${pairs.length} 条专业术语`);
+    },
+    [persistGlossary, showToast]
+  );
+
+  const triggerBlobDownload = useCallback((blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }, []);
+
+  const handleExportGlossaryTsv = useCallback(() => {
+    const tsv = formatGlossaryAsTsv(glossaryRef.current);
+    const blob = new Blob([tsv], {
+      type: "text/tab-separated-values;charset=utf-8",
+    });
+    triggerBlobDownload(blob, "transide-glossary.tsv");
+    showToast("已导出术语表 transide-glossary.tsv");
+  }, [showToast, triggerBlobDownload]);
+
   const handleToggleGlossaryEntry = useCallback(
     (id: string) => {
       const updated = glossaryRef.current.map((g) =>
@@ -775,7 +1335,31 @@ export function BilingualEditorApp({
     showToast("已载入 4 条科研示例术语");
   }, [persistGlossary, showToast]);
 
-  // --- V2 Structural Sentence-Pair Editing ---
+  const handleIgnoreGlossaryMismatches = useCallback(
+    (pairId: string, entryIds: string[]) => {
+      setIgnoredGlossaryByPair((prev) => {
+        const existing = new Set(prev[pairId] ?? []);
+        for (const id of entryIds) existing.add(id);
+        return { ...prev, [pairId]: Array.from(existing) };
+      });
+    },
+    []
+  );
+
+  const handleRetranslatePairForGlossary = useCallback(
+    (pairId: string) => {
+      clearPairDebounce(pairId);
+      dispatch({
+        type: "RECORD_BATCH_RETRANSLATE_PATCH",
+        pairIds: [pairId],
+        direction: "en-to-zh",
+      });
+      void triggerPairTranslation(pairId, "en-to-zh", false);
+    },
+    [clearPairDebounce, dispatch, triggerPairTranslation]
+  );
+
+  // --- Structural Sentence-Pair Editing (Insert, Split, Merge, Delete) ---
 
   const handleInsertPairAfter = useCallback(
     (pairId: string) => {
@@ -792,25 +1376,129 @@ export function BilingualEditorApp({
     [dispatch, showToast]
   );
 
+  const handleSplitPair = useCallback(
+    (pairId: string, lang: Language, cursorOffset: number | null) => {
+      clearPairDebounce(pairId);
+      const pair = findPairInDocument(stateRef.current.document, pairId);
+      if (!pair) return;
+
+      const sourceText = lang === "en" ? pair.en : pair.zh;
+      const oppositeText = lang === "en" ? pair.zh : pair.en;
+
+      const splitResult = computeSafeSentenceSplit({
+        sourceText,
+        lang,
+        cursorOffset,
+        oppositeText,
+      });
+
+      if (!splitResult) {
+        showToast("当前句子过短，无法继续拆分");
+        return;
+      }
+
+      const newPairId = `split-pair-${Date.now().toString(36)}-${pairUidCounterRef.current++}`;
+      const cfg = clientSettingsRef.current;
+      const canAutoTranslate =
+        cfg.provider === "openai-compatible"
+          ? cfg.apiKey.trim().length > 0
+          : cfg.apiKey.trim().length > 0 ||
+            serverApiStatusRef.current === "configured";
+
+      const req1 = canAutoTranslate ? ++requestCounterRef.current : undefined;
+      const req2 = canAutoTranslate ? ++requestCounterRef.current : undefined;
+
+      const nextState = dispatch({
+        type: "SPLIT_PAIR",
+        pairId,
+        lang,
+        newPairId,
+        firstSource: splitResult.firstSource,
+        secondSource: splitResult.secondSource,
+        firstOpposite: splitResult.firstOpposite,
+        secondOpposite: splitResult.secondOpposite,
+        firstTranslationRequestId: req1,
+        secondTranslationRequestId: req2,
+      });
+
+      showToast("已拆分为两句", {
+        label: "撤销",
+        onAction: () => {
+          handleUndo();
+          dismissToast();
+        },
+      });
+
+      if (canAutoTranslate && req1 !== undefined && req2 !== undefined) {
+        const dir = directionForEditedLanguage(lang);
+        const p1 = findPairInDocument(nextState.document, pairId);
+        const p2 = findPairInDocument(nextState.document, newPairId);
+        if (p1) {
+          void sendTranslationHttpRequest({
+            pairId: p1.id,
+            direction: dir,
+            requestId: req1,
+            sourceRevision: lang === "en" ? p1.enRevision : p1.zhRevision,
+            sourceText: lang === "en" ? p1.en : p1.zh,
+          });
+        }
+        if (p2) {
+          void sendTranslationHttpRequest({
+            pairId: p2.id,
+            direction: dir,
+            requestId: req2,
+            sourceRevision: lang === "en" ? p2.enRevision : p2.zhRevision,
+            sourceText: lang === "en" ? p2.en : p2.zh,
+          });
+        }
+      }
+    },
+    [
+      clearPairDebounce,
+      dismissToast,
+      dispatch,
+      handleUndo,
+      sendTranslationHttpRequest,
+      showToast,
+    ]
+  );
+
   const handleMergeWithNext = useCallback(
     (pairId: string) => {
       clearPairDebounce(pairId);
       dispatch({ type: "MERGE_PAIR_WITH_NEXT", pairId });
-      showToast("已合并相邻两句对");
+      showToast("已合并相邻两句对", {
+        label: "撤销",
+        onAction: () => {
+          handleUndo();
+          dismissToast();
+        },
+      });
     },
-    [clearPairDebounce, dispatch, showToast]
+    [clearPairDebounce, dismissToast, dispatch, handleUndo, showToast]
   );
 
   const handleDeletePair = useCallback(
     (pairId: string) => {
       clearPairDebounce(pairId);
+      const existing = findPairInDocument(stateRef.current.document, pairId);
+      if (!existing) return;
+      const hadContent =
+        existing.en.trim().length > 0 || existing.zh.trim().length > 0;
+
       dispatch({ type: "DELETE_PAIR", pairId });
-      showToast("已删除空句对");
+      showToast(hadContent ? "已删除该句对" : "已删除空句对", {
+        label: "撤销",
+        onAction: () => {
+          handleUndo();
+          dismissToast();
+        },
+      });
     },
-    [clearPairDebounce, dispatch, showToast]
+    [clearPairDebounce, dismissToast, dispatch, handleUndo, showToast]
   );
 
-  // --- File Upload & Drag-and-Drop ---
+  // --- File Upload, Drag-and-Drop & Bidirectional Paste ---
 
   const processFileObject = useCallback(
     async (file: File) => {
@@ -826,7 +1514,7 @@ export function BilingualEditorApp({
           setImportError(err.message);
         } else {
           setImportError(
-            "读取文件失败，请确认文件格式为英文 .docx 或 UTF-8 .txt。"
+            "读取文件失败，请确认文件格式为中/英文 .docx 或 UTF-8 .txt。"
           );
         }
       }
@@ -873,18 +1561,27 @@ export function BilingualEditorApp({
     }
   };
 
+  const detectedPasteLang: Language = useMemo(() => {
+    if (manualPasteLang) return manualPasteLang;
+    if (!pasteText.trim()) return "en";
+    return detectDominantLanguage(pasteText);
+  }, [manualPasteLang, pasteText]);
+
   const handleStartPasteTranslate = () => {
     setImportError(null);
     try {
-      const doc = parsePlainEnglishText(pasteText);
+      const doc = parseBilingualInputText(pasteText, {
+        sourceLang: detectedPasteLang,
+      });
       setIsPasteOpen(false);
       setPasteText("");
+      setManualPasteLang(null);
       loadImportedDocument(doc);
     } catch (err) {
       if (err instanceof DocParseError) {
         setImportError(err.message);
       } else {
-        setImportError("解析粘贴的英文文本失败，请检查内容后重试。");
+        setImportError("解析粘贴的文本失败，请检查内容后重试。");
       }
     }
   };
@@ -913,6 +1610,11 @@ export function BilingualEditorApp({
       setEditingCell(sel);
       setSelectedTarget(sel);
       setToolbarHint(null);
+      setIsRewriteMenuOpen(false);
+      setIsExportMenuOpen(false);
+      setActiveCellSubmenuKey((prev) =>
+        prev && !prev.startsWith(`${pairId}:${lang}:`) ? null : prev
+      );
       dispatch({ type: "SET_ACTIVE_SELECTION", selection: sel });
     },
     [dispatch]
@@ -949,6 +1651,8 @@ export function BilingualEditorApp({
         pairId,
         lang,
         text: newText,
+        timestamp: Date.now(),
+        isComposing,
       });
 
       const updatedPair = findPairInDocument(nextState.document, pairId);
@@ -977,6 +1681,8 @@ export function BilingualEditorApp({
           pairId,
           lang,
           text: committedText,
+          timestamp: Date.now(),
+          isComposing: false,
         });
         const found = findPairInDocument(nextState.document, pairId);
         if (!found) return;
@@ -1018,14 +1724,14 @@ export function BilingualEditorApp({
 
   const requestRewriteForTarget = useCallback(
     async (pairId: string, lang: Language, style: RewriteStyle) => {
-      setIsRewriteMenuOpen(false);
+      closeAllDropdowns();
       setToolbarHint(null);
       const pair = findPairInDocument(stateRef.current.document, pairId);
       if (!pair) return;
 
       const sourceText = (lang === "en" ? pair.en : pair.zh).trim();
       if (!sourceText) {
-        setToolbarHint("当前选中的句子为空，请先输入内容后再点击“改写”。");
+        showToast("当前选中的句子为空，请先输入内容后再点击“改写”");
         return;
       }
 
@@ -1069,13 +1775,16 @@ export function BilingualEditorApp({
             // ignore
           }
           if (payload.code === "MISSING_API_KEY" || res.status === 503) {
-            if (!clientSettingsRef.current.apiKey.trim()) {
+            if (
+              clientSettingsRef.current.provider === "gemini" &&
+              !clientSettingsRef.current.apiKey.trim()
+            ) {
               setServerApiStatus("missing");
             }
             setIsConfigBannerCollapsed(false);
             setMissingKeyAlert(
               payload.error ||
-                "未检测到可用密钥，可点击右上角「客定 API」填入你的免费 Gemini API Key。"
+                "未检测到可用密钥，可点击右上角「客定 API」填入你的 API Key。"
             );
             dispatch({
               type: "FAIL_REWRITE",
@@ -1098,7 +1807,10 @@ export function BilingualEditorApp({
         }
 
         const data = (await res.json()) as { rewritten: string };
-        if (!clientSettingsRef.current.apiKey.trim()) {
+        if (
+          clientSettingsRef.current.provider === "gemini" &&
+          !clientSettingsRef.current.apiKey.trim()
+        ) {
           setServerApiStatus("configured");
         }
         setMissingKeyAlert(null);
@@ -1116,7 +1828,13 @@ export function BilingualEditorApp({
         });
       }
     },
-    [buildRequestAuthHeaders, dispatch, getActiveGlossaryPairs]
+    [
+      buildRequestAuthHeaders,
+      closeAllDropdowns,
+      dispatch,
+      getActiveGlossaryPairs,
+      showToast,
+    ]
   );
 
   const handleAdoptRewrite = useCallback(() => {
@@ -1157,6 +1875,7 @@ export function BilingualEditorApp({
   const handleCheckTypos = useCallback(async () => {
     setToolbarHint(null);
     setOpenTypoId(null);
+    closeAllDropdowns();
 
     const allPairs: Array<{ pairId: string; en: string; zh: string }> = [];
     for (const block of stateRef.current.document.blocks) {
@@ -1173,18 +1892,28 @@ export function BilingualEditorApp({
 
     if (allPairs.length === 0) return;
 
+    const checkGen = ++typoCheckGenRef.current;
+    const batchSize =
+      clientSettingsRef.current.provider === "openai-compatible"
+        ? TYPO_BATCH_SIZE_OPENAI
+        : TYPO_BATCH_SIZE_GEMINI;
+
     dispatch({ type: "START_TYPO_CHECK" });
 
     const collectedIssues: TypoIssue[] = [];
 
     try {
-      for (let i = 0; i < allPairs.length; i += TYPO_BATCH_SIZE) {
-        const chunk = allPairs.slice(i, i + TYPO_BATCH_SIZE);
+      for (let i = 0; i < allPairs.length; i += batchSize) {
+        if (typoCheckGenRef.current !== checkGen) return;
+
+        const chunk = allPairs.slice(i, i + batchSize);
         const res = await fetch("/api/check-typos", {
           method: "POST",
           headers: buildRequestAuthHeaders(),
           body: JSON.stringify({ items: chunk }),
         });
+
+        if (typoCheckGenRef.current !== checkGen) return;
 
         if (!res.ok) {
           let payload: ApiErrorPayload = {
@@ -1196,13 +1925,16 @@ export function BilingualEditorApp({
             // ignore
           }
           if (payload.code === "MISSING_API_KEY" || res.status === 503) {
-            if (!clientSettingsRef.current.apiKey.trim()) {
+            if (
+              clientSettingsRef.current.provider === "gemini" &&
+              !clientSettingsRef.current.apiKey.trim()
+            ) {
               setServerApiStatus("missing");
             }
             setIsConfigBannerCollapsed(false);
             const msg =
               payload.error ||
-              "未检测到可用密钥，可点击右上角「客定 API」填入你的免费 Gemini API Key。";
+              "未检测到可用密钥，可点击右上角「客定 API」填入你的 API Key。";
             setMissingKeyAlert(msg);
             dispatch({
               type: "FAIL_TYPO_CHECK",
@@ -1226,7 +1958,12 @@ export function BilingualEditorApp({
         }
       }
 
-      if (!clientSettingsRef.current.apiKey.trim()) {
+      if (typoCheckGenRef.current !== checkGen) return;
+
+      if (
+        clientSettingsRef.current.provider === "gemini" &&
+        !clientSettingsRef.current.apiKey.trim()
+      ) {
         setServerApiStatus("configured");
       }
       setMissingKeyAlert(null);
@@ -1235,13 +1972,14 @@ export function BilingualEditorApp({
         issues: collectedIssues,
       });
     } catch {
+      if (typoCheckGenRef.current !== checkGen) return;
       dispatch({
         type: "FAIL_TYPO_CHECK",
         status: "error",
         message: "网络连接异常，错字检查未能完成。",
       });
     }
-  }, [buildRequestAuthHeaders, dispatch]);
+  }, [buildRequestAuthHeaders, closeAllDropdowns, dispatch]);
 
   const handleApplyTypo = useCallback(
     (issueId: string) => {
@@ -1310,11 +2048,11 @@ export function BilingualEditorApp({
     [dispatch]
   );
 
-  // --- Copy & Export Handlers (.docx, .md, .txt, Clipboard) ---
+  // --- Copy & Export Handlers (.docx Bilingual / Chinese / English, .md, .txt, Clipboard) ---
 
   const copyTextToClipboard = useCallback(
     async (content: string, successLabel: string) => {
-      setIsExportMenuOpen(false);
+      closeAllDropdowns();
       if (!content.trim()) {
         showToast("当前没有可复制的文本内容");
         return;
@@ -1326,7 +2064,7 @@ export function BilingualEditorApp({
         showToast("浏览器未授予剪贴板权限，请改用下载导出");
       }
     },
-    [showToast]
+    [closeAllDropdowns, showToast]
   );
 
   const handleCopySingleSentence = useCallback(
@@ -1339,20 +2077,9 @@ export function BilingualEditorApp({
     [copyTextToClipboard]
   );
 
-  const triggerBlobDownload = useCallback((blob: Blob, filename: string) => {
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-  }, []);
-
   const handleDownloadTextFile = useCallback(
     (format: "md" | "txt") => {
-      setIsExportMenuOpen(false);
+      closeAllDropdowns();
       const content = formatBilingualText(
         stateRef.current.document,
         format === "md"
@@ -1368,12 +2095,12 @@ export function BilingualEditorApp({
       triggerBlobDownload(blob, filename);
       showToast(`已下载 ${filename}`);
     },
-    [showToast, triggerBlobDownload]
+    [closeAllDropdowns, showToast, triggerBlobDownload]
   );
 
   const handleDownloadDocxFile = useCallback(
-    async (mode: "bilingual" | "zh-only") => {
-      setIsExportMenuOpen(false);
+    async (mode: "bilingual" | "zh-only" | "en-only") => {
+      closeAllDropdowns();
       const safeTitle =
         stateRef.current.document.title
           .replace(/[\\/:*?"<>|]+/g, "-")
@@ -1382,11 +2109,18 @@ export function BilingualEditorApp({
         const bytes =
           mode === "bilingual"
             ? await buildBilingualDocxBytes(stateRef.current.document)
-            : await buildChineseDocxBytes(stateRef.current.document);
+            : mode === "zh-only"
+              ? await buildChineseDocxBytes(stateRef.current.document)
+              : await buildEnglishDocxBytes(stateRef.current.document);
         const blob = new Blob([bytes as unknown as BlobPart], {
           type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         });
-        const suffix = mode === "bilingual" ? "双语对照" : "纯中文译文";
+        const suffix =
+          mode === "bilingual"
+            ? "双语对照"
+            : mode === "zh-only"
+              ? "纯中文译文"
+              : "纯英文文稿";
         const filename = `${safeTitle}-${suffix}.docx`;
         triggerBlobDownload(blob, filename);
         showToast(`已导出 Word 文档：${filename}`);
@@ -1394,7 +2128,7 @@ export function BilingualEditorApp({
         showToast("生成 .docx 文件失败，请稍后重试");
       }
     },
-    [showToast, triggerBlobDownload]
+    [closeAllDropdowns, showToast, triggerBlobDownload]
   );
 
   // Pre-group typo issues by `${pairId}:${lang}`
@@ -1412,6 +2146,83 @@ export function BilingualEditorApp({
     }
     return map;
   }, [state.typoIssues]);
+
+  // Precompute live glossary mismatches per pair (O(1) WeakMap cached on untouched rows)
+  const glossaryMismatchesByPair = useMemo(() => {
+    const map = new Map<string, GlossaryMismatch[]>();
+    if (glossaryEntries.length === 0) return map;
+
+    for (const block of state.document.blocks) {
+      for (const pair of block.pairs) {
+        const ignoredArr = ignoredGlossaryByPair[pair.id];
+        const ignoredSet =
+          ignoredArr && ignoredArr.length > 0 ? new Set(ignoredArr) : undefined;
+        const mismatches = detectPairGlossaryMismatches(
+          pair,
+          glossaryEntries,
+          ignoredSet
+        );
+        if (mismatches.length > 0) {
+          map.set(pair.id, mismatches);
+        }
+      }
+    }
+    return map;
+  }, [glossaryEntries, ignoredGlossaryByPair, state.document.blocks]);
+
+  const handleBatchRetranslateGlossaryMismatches = useCallback(async () => {
+    const cfg = clientSettingsRef.current;
+    const knownNoKey =
+      cfg.provider === "openai-compatible"
+        ? !cfg.apiKey.trim()
+        : !cfg.apiKey.trim() && serverApiStatusRef.current === "missing";
+
+    if (knownNoKey) {
+      setIsSettingsModalOpen(true);
+      showToast("请先配置可用的 API Key 后再执行批量术语对齐重译");
+      return;
+    }
+
+    const targetPairIds = Array.from(glossaryMismatchesByPair.keys());
+    if (targetPairIds.length === 0) return;
+
+    for (const pid of targetPairIds) {
+      clearPairDebounce(pid);
+    }
+
+    dispatch({
+      type: "RECORD_BATCH_RETRANSLATE_PATCH",
+      pairIds: targetPairIds,
+      direction: "en-to-zh",
+    });
+
+    showToast(`正在按锁定术语重译 ${targetPairIds.length} 句未对齐译文`, {
+      label: "撤销",
+      onAction: () => {
+        handleUndo();
+        dismissToast();
+      },
+    });
+
+    let idx = 0;
+    const worker = async () => {
+      while (idx < targetPairIds.length) {
+        const current = targetPairIds[idx++];
+        const outcome = await triggerPairTranslation(current, "en-to-zh", false);
+        if (outcome.missingKey) break;
+      }
+    };
+    const count = Math.min(BATCH_CONCURRENCY, targetPairIds.length);
+    await Promise.all(Array.from({ length: count }, () => worker()));
+  }, [
+    clearPairDebounce,
+    dismissToast,
+    dispatch,
+    glossaryMismatchesByPair,
+    handleUndo,
+    showToast,
+    triggerPairTranslation,
+  ]);
 
   const docStats = useMemo(
     () => computeDocumentStats(state.document),
@@ -1434,9 +2245,13 @@ export function BilingualEditorApp({
     const paragraphs = trimmed
       .split(/\r?\n+/)
       .filter((line) => line.trim().length > 0).length;
+    if (detectedPasteLang === "zh") {
+      const chars = trimmed.replace(/\s+/g, "").length;
+      return { paragraphs, countLabel: `约 ${chars} 字` };
+    }
     const words = trimmed.split(/\s+/).length;
-    return { paragraphs, words };
-  }, [pasteText]);
+    return { paragraphs, countLabel: `约 ${words} 词` };
+  }, [detectedPasteLang, pasteText]);
 
   // Precompute global sentence indices & search/filter visibility across blocks
   const blockWithIndices = useMemo(() => {
@@ -1452,6 +2267,7 @@ export function BilingualEditorApp({
     }> = [];
     let nextIndex = 1;
     let visibleCount = 0;
+    const visiblePairIds: string[] = [];
 
     for (const block of state.document.blocks) {
       const items = [];
@@ -1465,15 +2281,20 @@ export function BilingualEditorApp({
         const hasOpenTypo =
           (typoIssuesByCell.get(`${pair.id}:en`)?.length ?? 0) > 0 ||
           (typoIssuesByCell.get(`${pair.id}:zh`)?.length ?? 0) > 0;
+        const hasGlossaryMismatch = glossaryMismatchesByPair.has(pair.id);
         const hasIssueStatus =
           pair.status === "conflict" ||
           pair.status === "error" ||
           pair.status === "missing_key" ||
-          hasOpenTypo;
+          hasOpenTypo ||
+          hasGlossaryMismatch;
 
         const matchesFilter = !onlyIssuesFilter || hasIssueStatus;
         const hidden = !(matchesSearch && matchesFilter);
-        if (!hidden) visibleCount += 1;
+        if (!hidden) {
+          visibleCount += 1;
+          visiblePairIds.push(pair.id);
+        }
 
         items.push({
           pair,
@@ -1485,18 +2306,133 @@ export function BilingualEditorApp({
       }
       result.push({ block, items });
     }
-    return { blocks: result, visibleCount };
+    return { blocks: result, visibleCount, visiblePairIds };
   }, [
+    glossaryMismatchesByPair,
     onlyIssuesFilter,
     searchQuery,
     state.document.blocks,
     typoIssuesByCell,
   ]);
 
+  const visiblePairIdsRef = useRef<string[]>(blockWithIndices.visiblePairIds);
+  useEffect(() => {
+    visiblePairIdsRef.current = blockWithIndices.visiblePairIds;
+  }, [blockWithIndices.visiblePairIds]);
+
+  const activeNavRef = useRef<ActiveSelection | null>(null);
+  useEffect(() => {
+    activeNavRef.current = editingCell ?? selectedTarget;
+  }, [editingCell, selectedTarget]);
+
+  // Global keyboard shortcuts: Ctrl/⌘+Z, Ctrl/⌘+Shift+Z / Ctrl+Y, Alt+↑/↓, Ctrl/⌘+Shift+F
+  // Strictly isolated from IME composition, open modal dialogs, and non-sentence inputs!
+  useEffect(() => {
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (isSettingsModalOpen) return;
+
+      const activeEl = document.activeElement as HTMLElement | null;
+      const tagName = activeEl?.tagName ?? "";
+      const isSentenceSurface =
+        Boolean(activeEl?.classList.contains("sentence-textarea")) ||
+        Boolean(activeEl?.classList.contains("sentence-rich-display"));
+      const isNonSentenceTextInput =
+        !isSentenceSurface &&
+        (tagName === "INPUT" ||
+          tagName === "TEXTAREA" ||
+          tagName === "SELECT" ||
+          activeEl?.isContentEditable === true);
+
+      const mod = e.metaKey || e.ctrlKey;
+      const keyLower = e.key.toLowerCase();
+
+      // Ctrl/⌘ + Shift + F -> Open & focus bilingual search bar
+      if (mod && e.shiftKey && keyLower === "f") {
+        e.preventDefault();
+        setIsSearchOpen(true);
+        requestAnimationFrame(() => {
+          const searchEl = document.getElementById(
+            "search-pairs-input"
+          ) as HTMLInputElement | null;
+          searchEl?.focus();
+          searchEl?.select();
+        });
+        return;
+      }
+
+      // Do not hijack undo/redo or row navigation while user is typing in search/paste/glossary/title inputs
+      if (isNonSentenceTextInput) {
+        return;
+      }
+
+      // Undo: Ctrl/⌘ + Z (without Shift)
+      if (mod && !e.shiftKey && !e.altKey && keyLower === "z") {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+
+      // Redo: Ctrl/⌘ + Shift + Z or Ctrl + Y
+      if (
+        (mod && e.shiftKey && !e.altKey && keyLower === "z") ||
+        (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && keyLower === "y")
+      ) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+
+      // Alt + ArrowUp / ArrowDown -> Cross-row same-column navigation skipping search-hidden rows
+      if (
+        e.altKey &&
+        !mod &&
+        !e.shiftKey &&
+        (e.key === "ArrowDown" || e.key === "ArrowUp")
+      ) {
+        const visibleIds = visiblePairIdsRef.current;
+        if (visibleIds.length === 0) return;
+
+        e.preventDefault();
+        const cur = activeNavRef.current;
+        const targetLang: Language = cur?.lang ?? "en";
+        const curIdx = cur ? visibleIds.indexOf(cur.pairId) : -1;
+
+        let nextIdx: number;
+        if (curIdx === -1) {
+          nextIdx = e.key === "ArrowDown" ? 0 : visibleIds.length - 1;
+        } else if (e.key === "ArrowDown") {
+          nextIdx = Math.min(visibleIds.length - 1, curIdx + 1);
+        } else {
+          nextIdx = Math.max(0, curIdx - 1);
+        }
+
+        const nextPairId = visibleIds[nextIdx];
+        const textareaEl = document.getElementById(
+          `input-${nextPairId}-${targetLang}`
+        ) as HTMLTextAreaElement | null;
+
+        if (textareaEl) {
+          textareaEl.focus();
+        } else {
+          // Row currently renders proofread overlay -> click cell to enter direct edit cleanly
+          document.getElementById(`cell-${nextPairId}-${targetLang}`)?.click();
+        }
+      }
+    };
+
+    window.addEventListener("keydown", handleGlobalKeyDown);
+    return () => window.removeEventListener("keydown", handleGlobalKeyDown);
+  }, [handleRedo, handleUndo, isSettingsModalOpen]);
+
   const showMissingKeyBanner =
-    !hasUserByokKey &&
-    serverApiStatus === "missing" &&
+    !effectiveApiReady &&
+    (clientSettings.provider === "openai-compatible" ||
+      serverApiStatus === "missing") &&
     !isConfigBannerCollapsed;
+
+  const activeVendorShortLabel =
+    LLM_VENDOR_PRESETS[clientSettings.vendorPreset]?.shortLabel ?? "Gemini";
 
   return (
     <div
@@ -1526,7 +2462,7 @@ export function BilingualEditorApp({
             </svg>
             <p className="dropzone-title">松开鼠标导入文稿</p>
             <p className="dropzone-desc">
-              支持英文 .docx（保留标题与段落层级）及 UTF-8 .txt
+              支持中文或英文 .docx（保留标题与段落层级）及 UTF-8 .txt
             </p>
           </div>
         </div>
@@ -1542,7 +2478,7 @@ export function BilingualEditorApp({
               <span>TranSide 英中对照翻译编辑器</span>
             </h1>
             <span className="brand-subtitle">
-              逐句对齐 · 双栏直接编辑 · 客定 API 与术语库
+              双向互译 · 自动草稿 · 多模型 BYOK 与术语巡检
             </span>
           </div>
 
@@ -1552,7 +2488,7 @@ export function BilingualEditorApp({
               id="api-settings-btn"
               data-testid="api-settings-btn"
               className="btn"
-              title="配置你自己的 Gemini API 密钥、模型与领域文风（BYOK）"
+              title="配置 Gemini / DeepSeek / OpenAI / Qwen / OpenRouter 密钥与领域文风（BYOK）"
               onClick={() => setIsSettingsModalOpen(true)}
             >
               <span
@@ -1563,6 +2499,9 @@ export function BilingualEditorApp({
               />
               <span>
                 {hasUserByokKey ? "客定 API (已启用)" : "客定 API"}
+                {hasUserByokKey && (
+                  <span className="api-btn-sub"> · {activeVendorShortLabel}</span>
+                )}
               </span>
             </button>
 
@@ -1595,7 +2534,7 @@ export function BilingualEditorApp({
               id="upload-file-btn"
               data-testid="upload-file-btn"
               className="btn"
-              title="支持英文 .docx 与 UTF-8 .txt，也可直接拖拽文件到页面"
+              title="支持中/英文 .docx 与 UTF-8 .txt，也可直接拖拽文件到页面"
               onClick={() => fileInputRef.current?.click()}
             >
               <svg
@@ -1641,7 +2580,7 @@ export function BilingualEditorApp({
                 <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
                 <rect x="8" y="2" width="8" height="4" rx="1" ry="1" />
               </svg>
-              <span>粘贴英文</span>
+              <span>粘贴中 / 英</span>
             </button>
           </div>
         </div>
@@ -1650,7 +2589,13 @@ export function BilingualEditorApp({
       <GlossaryDrawer
         isOpen={isGlossaryOpen}
         entries={glossaryEntries}
+        mismatchPairCount={glossaryMismatchesByPair.size}
         onAddEntry={handleAddGlossaryEntry}
+        onBulkImportEntries={handleBulkImportGlossary}
+        onExportTsv={handleExportGlossaryTsv}
+        onBatchRetranslateMismatches={() => {
+          void handleBatchRetranslateGlossaryMismatches();
+        }}
         onToggleEntry={handleToggleGlossaryEntry}
         onRemoveEntry={handleRemoveGlossaryEntry}
         onLoadSampleTerms={handleLoadSampleGlossary}
@@ -1660,29 +2605,58 @@ export function BilingualEditorApp({
       {isPasteOpen && (
         <section
           className="paste-drawer"
-          aria-label="粘贴英文导入面板"
+          aria-label="粘贴中英文导入面板"
           data-testid="paste-drawer"
         >
           <div className="paste-drawer-inner">
             <div className="paste-drawer-header">
-              <label
-                htmlFor="paste-english-input"
-                className="paste-drawer-label"
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "10px",
+                  flexWrap: "wrap",
+                }}
               >
-                粘贴英文正文
-              </label>
+                <label
+                  htmlFor="paste-english-input"
+                  className="paste-drawer-label"
+                >
+                  粘贴中文或英文正文
+                </label>
+                <button
+                  type="button"
+                  data-testid="paste-direction-toggle"
+                  className="paste-direction-pill"
+                  title="点击可手动切换源语种与翻译方向"
+                  onClick={() =>
+                    setManualPasteLang(
+                      detectedPasteLang === "en" ? "zh" : "en"
+                    )
+                  }
+                >
+                  {detectedPasteLang === "zh"
+                    ? "识别方向：中文 → 英文 ⇄"
+                    : "识别方向：英文 → 中文 ⇄"}
+                </button>
+              </div>
               <span className="paste-drawer-hint">
-                保留换行段落分组，自动处理 Dr.、e.g.、3.14 等缩写与小数分句（支持
-                Ctrl/⌘ + Enter 快捷导入）
+                自动识别语种并保留段落分组，精准处理 Dr.、e.g.、3.14 及中文括号分句（Ctrl/⌘ + Enter 导入）
               </span>
             </div>
             <textarea
               id="paste-english-input"
               data-testid="paste-english-input"
               className="paste-textarea"
-              placeholder="在此粘贴一段或多段英文内容，点击“开始对照翻译”立即进入双栏编辑…"
+              placeholder="在此粘贴一段或多段中文或英文内容，点击“开始对照翻译”立即进入双栏编辑…"
               value={pasteText}
-              onChange={(e) => setPasteText(e.target.value)}
+              onChange={(e) => {
+                const val = e.target.value;
+                setPasteText(val);
+                if (!val.trim()) {
+                  setManualPasteLang(null);
+                }
+              }}
               onKeyDown={(e) => {
                 if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                   if (pasteText.trim()) {
@@ -1699,14 +2673,29 @@ export function BilingualEditorApp({
                   id="fill-demo-paste-btn"
                   data-testid="fill-demo-paste-btn"
                   className="btn btn-ghost btn-xs"
-                  onClick={() => setPasteText(QUICK_DEMO_PASTE_TEXT)}
+                  onClick={() => {
+                    setManualPasteLang(null);
+                    setPasteText(QUICK_DEMO_PASTE_TEXT);
+                  }}
                 >
-                  填入示例短文
+                  填入英文示例
+                </button>
+                <button
+                  type="button"
+                  id="fill-demo-zh-paste-btn"
+                  data-testid="fill-demo-zh-paste-btn"
+                  className="btn btn-ghost btn-xs"
+                  onClick={() => {
+                    setManualPasteLang(null);
+                    setPasteText(QUICK_DEMO_ZH_PASTE_TEXT);
+                  }}
+                >
+                  填入中文示例
                 </button>
                 {pastePreviewStats && (
                   <span>
-                    已识别 {pastePreviewStats.paragraphs} 段 · 约{" "}
-                    {pastePreviewStats.words} 词
+                    已识别 {pastePreviewStats.paragraphs} 段 ·{" "}
+                    {pastePreviewStats.countLabel}
                   </span>
                 )}
               </div>
@@ -1749,10 +2738,9 @@ export function BilingualEditorApp({
                   <span> {missingKeyAlert} </span>
                 ) : (
                   <span>
-                    你可直接体验双栏排版、句对高亮、结构调整与导出功能；若需开启实时
-                    Gemini 双向翻译、改写与错字检查，点击右上角{" "}
+                    你可直接体验双栏排版、中英分句、拆分/撤销与导出功能；若需开启实时双向翻译、改写与错字检查，点击右上角{" "}
                     <strong>「客定 API」</strong>{" "}
-                    即可填入你自己的免费密钥（也支持服务端配置{" "}
+                    可填入 Gemini / DeepSeek / OpenAI / Qwen / OpenRouter 密钥（或服务端配置{" "}
                     <code>GEMINI_API_KEY</code>）。
                   </span>
                 )}
@@ -1761,10 +2749,9 @@ export function BilingualEditorApp({
               {showSetupSteps && (
                 <div className="setup-steps-box">
                   <div className="setup-step-card">
-                    <strong>方式 A：访客自带密钥 (BYOK)</strong>
+                    <strong>方式 A：访客自带密钥 (多模型 BYOK)</strong>
                     <div>
-                      点击右上角「客定 API」，粘贴你在 Google AI Studio
-                      免费申请的 Key（默认仅保存在当前页面内存，关闭即销毁）。
+                      点击右上角「客定 API」，一键选择 Gemini（免费层免绑卡）、DeepSeek、OpenAI、百炼 Qwen 或 OpenRouter。
                     </div>
                   </div>
                   <div className="setup-step-card">
@@ -1866,9 +2853,43 @@ export function BilingualEditorApp({
       <div className="editor-toolbar-wrap">
         <nav className="editor-toolbar" aria-label="编辑器工具栏">
           <div className="doc-meta">
-            <span className="doc-title-badge" title={state.document.title}>
-              {state.document.title}
-            </span>
+            {isEditingTitle ? (
+              <input
+                ref={titleInputRef}
+                type="text"
+                data-testid="doc-title-input"
+                className="doc-title-input"
+                maxLength={80}
+                aria-label="编辑文稿标题"
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onBlur={commitTitleRename}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    commitTitleRename();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    setIsEditingTitle(false);
+                  }
+                }}
+              />
+            ) : (
+              <button
+                type="button"
+                data-testid="doc-title-badge"
+                className="doc-title-badge doc-title-editable"
+                title="点击原地重命名文稿标题（导出文件时同步使用）"
+                onClick={startEditingTitle}
+              >
+                <span className="doc-title-text">{state.document.title}</span>
+                <span className="doc-title-edit-icon" aria-hidden="true">
+                  ✎
+                </span>
+              </button>
+            )}
+
             {state.document.isSample ? (
               <span className="sample-tag" data-testid="sample-doc-badge">
                 双语示例文档
@@ -1887,27 +2908,20 @@ export function BilingualEditorApp({
 
             <button
               type="button"
-              className="api-status-pill api-status-pill-clickable"
-              title={`当前模型：${effectiveModelName} · 文风：${DOMAIN_PRESET_LABELS[clientSettings.domainPreset]}（点击修改客定设置）`}
-              onClick={() => setIsSettingsModalOpen(true)}
+              id="new-blank-doc-btn"
+              data-testid="new-blank-doc-btn"
+              className="btn btn-ghost btn-xs"
+              onClick={handleNewBlankDocument}
             >
-              <span
-                className={`status-dot ${
-                  effectiveApiReady ? "status-dot-ready" : "status-dot-demo"
-                }`}
-                aria-hidden="true"
-              />
-              <span>
-                {hasUserByokKey
-                  ? `客定密钥 · ${DOMAIN_PRESET_LABELS[clientSettings.domainPreset]}`
-                  : effectiveApiReady
-                    ? `Gemini 就绪 · ${DOMAIN_PRESET_LABELS[clientSettings.domainPreset]}`
-                    : "示例模式 · 点击配 API"}
-              </span>
+              清空新建
             </button>
 
-            <span className="selection-indicator">
-              共 {docStats.pairCount} 句对
+            <span
+              className="selection-indicator"
+              data-testid="doc-meta-summary"
+            >
+              共 {docStats.pairCount} 句
+              {hasAutoSavedDraft ? " · 已自动保存" : ""}
             </span>
 
             {docStats.failedOrMissingCount > 0 && (
@@ -1924,14 +2938,34 @@ export function BilingualEditorApp({
           </div>
 
           <div className="toolbar-tools">
-            <span
-              className="selection-indicator"
-              data-testid="selection-indicator"
-            >
-              {selectedTarget
-                ? `已选：${selectedTarget.lang === "en" ? "英文句" : "中文句"}`
-                : "点击任一句子可改写"}
-            </span>
+            <div className="history-btn-group" role="group" aria-label="撤销与重做">
+              <button
+                type="button"
+                id="undo-btn"
+                data-testid="undo-btn"
+                className="btn btn-sm btn-icon-compact"
+                disabled={state.past.length === 0}
+                title="撤销上一步修改 (Ctrl/⌘ + Z)"
+                aria-label="撤销"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleUndo}
+              >
+                ↶
+              </button>
+              <button
+                type="button"
+                id="redo-btn"
+                data-testid="redo-btn"
+                className="btn btn-sm btn-icon-compact"
+                disabled={state.future.length === 0}
+                title="重做 (Ctrl/⌘ + Shift + Z)"
+                aria-label="重做"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleRedo}
+              >
+                ↷
+              </button>
+            </div>
 
             <div className="menu-anchor" ref={rewriteMenuRef}>
               <button
@@ -1944,10 +2978,9 @@ export function BilingualEditorApp({
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
                   setIsExportMenuOpen(false);
+                  setActiveCellSubmenuKey(null);
                   if (!selectedTarget) {
-                    setToolbarHint(
-                      "请先点击左侧英文或右侧中文中的任意一句，再选择“改写”。"
-                    );
+                    showToast("请先点击左侧英文或右侧中文中的任意一句，再选择“改写”");
                     return;
                   }
                   setIsRewriteMenuOpen((prev) => !prev);
@@ -2017,7 +3050,9 @@ export function BilingualEditorApp({
               data-testid="toggle-search-btn"
               className="btn btn-sm"
               aria-expanded={isSearchOpen}
+              title="搜索与问题句筛选 (Ctrl/⌘ + Shift + F)"
               onClick={() => {
+                closeAllDropdowns();
                 setIsSearchOpen((prev) => {
                   if (prev) {
                     setSearchQuery("");
@@ -2065,6 +3100,7 @@ export function BilingualEditorApp({
                 aria-expanded={isExportMenuOpen}
                 onClick={() => {
                   setIsRewriteMenuOpen(false);
+                  setActiveCellSubmenuKey(null);
                   setIsExportMenuOpen((prev) => !prev);
                 }}
               >
@@ -2095,7 +3131,17 @@ export function BilingualEditorApp({
                     onClick={() => void handleDownloadDocxFile("zh-only")}
                   >
                     <span>下载中文 .docx</span>
-                    <span className="dropdown-item-desc">Word 纯译文</span>
+                    <span className="dropdown-item-desc">Word 纯中文</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="export-download-en-docx"
+                    className="dropdown-item-btn"
+                    onClick={() => void handleDownloadDocxFile("en-only")}
+                  >
+                    <span>下载英文 .docx</span>
+                    <span className="dropdown-item-desc">Word 纯英文</span>
                   </button>
                   <button
                     type="button"
@@ -2110,6 +3156,21 @@ export function BilingualEditorApp({
                     }
                   >
                     <span>复制中文译文</span>
+                    <span className="dropdown-item-desc">剪贴板</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="export-copy-en"
+                    className="dropdown-item-btn"
+                    onClick={() =>
+                      void copyTextToClipboard(
+                        formatEnglishOnly(state.document, false),
+                        "已复制全部英文全文"
+                      )
+                    }
+                  >
+                    <span>复制英文全文</span>
                     <span className="dropdown-item-desc">剪贴板</span>
                   </button>
                   <button
@@ -2164,6 +3225,13 @@ export function BilingualEditorApp({
                 placeholder="输入英文或中文关键词实时筛选句对…"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+                    setSearchQuery("");
+                    setOnlyIssuesFilter(false);
+                    setIsSearchOpen(false);
+                  }
+                }}
               />
             </div>
             <div className="filter-pills-group">
@@ -2182,7 +3250,7 @@ export function BilingualEditorApp({
                   onChange={(e) => setOnlyIssuesFilter(e.target.checked)}
                   style={{ accentColor: "var(--accent-primary)" }}
                 />
-                <span>仅看冲突 / 失败 / 错字句</span>
+                <span>仅看冲突 / 失败 / 错字 / 术语待对齐句</span>
               </label>
               <span>
                 显示 {blockWithIndices.visibleCount} / {docStats.pairCount} 句
@@ -2191,28 +3259,64 @@ export function BilingualEditorApp({
           </div>
         )}
 
-        {batchProgress.running && batchProgress.total > 0 && (
-          <div
-            className="batch-progress-strip"
-            role="status"
-            data-testid="batch-progress-strip"
-          >
-            <span>
-              正在分批翻译导入文稿：已完成 {batchProgress.completed} /{" "}
-              {batchProgress.total} 句
-            </span>
-            <div className="progress-track" aria-hidden="true">
-              <div
-                className="progress-fill"
-                style={{
-                  width: `${Math.round(
-                    (batchProgress.completed / batchProgress.total) * 100
-                  )}%`,
-                }}
-              />
+        {(batchProgress.running || batchProgress.paused) &&
+          batchProgress.total > 0 && (
+            <div
+              className="batch-progress-strip"
+              role="status"
+              data-testid="batch-progress-strip"
+            >
+              <span>
+                {batchProgress.paused
+                  ? !effectiveApiReady
+                    ? `已按句对齐分段（共 ${batchProgress.total} 句）：配置 API 密钥后点击“继续翻译”即可自动补齐译文`
+                    : `分批翻译已暂停：已完成 ${batchProgress.completed} / ${batchProgress.total} 句`
+                  : `正在分批翻译导入文稿：已完成 ${batchProgress.completed} / ${batchProgress.total} 句`}
+              </span>
+              <div className="batch-progress-controls">
+                <div className="progress-track" aria-hidden="true">
+                  <div
+                    className="progress-fill"
+                    style={{
+                      width: `${Math.round(
+                        (batchProgress.completed / batchProgress.total) * 100
+                      )}%`,
+                    }}
+                  />
+                </div>
+                {batchProgress.paused ? (
+                  <>
+                    {!effectiveApiReady && (
+                      <button
+                        type="button"
+                        className="btn btn-xs"
+                        onClick={() => setIsSettingsModalOpen(true)}
+                      >
+                        配置 API
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="resume-batch-btn"
+                      className="btn btn-primary btn-xs"
+                      onClick={handleResumeBatchQueue}
+                    >
+                      继续翻译
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="pause-batch-btn"
+                    className="btn btn-xs"
+                    onClick={handlePauseBatchQueue}
+                  >
+                    暂停
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
-        )}
+          )}
       </div>
 
       <main className="manuscript-wrapper">
@@ -2271,19 +3375,31 @@ export function BilingualEditorApp({
                         isHovered={isHovered}
                         isActive={isActive}
                         focusedLang={focusedLang}
+                        activeCellSubmenuKey={activeCellSubmenuKey}
+                        onToggleCellSubmenu={handleToggleCellSubmenu}
                         batchCompletedCount={batchProgress.completed}
                         batchTotalCount={batchProgress.total}
+                        batchPaused={batchProgress.paused}
                         enTypoIssues={
                           typoIssuesByCell.get(`${pair.id}:en`) ?? []
                         }
                         zhTypoIssues={
                           typoIssuesByCell.get(`${pair.id}:zh`) ?? []
                         }
+                        glossaryMismatches={
+                          glossaryMismatchesByPair.get(pair.id) ?? []
+                        }
                         openTypoId={openTypoId}
                         rewriteProposal={rowRewriteProposal}
                         onOpenTypo={setOpenTypoId}
                         onApplyTypo={handleApplyTypo}
                         onIgnoreTypo={handleIgnoreTypo}
+                        onRetranslateForGlossary={
+                          handleRetranslatePairForGlossary
+                        }
+                        onIgnoreGlossaryMismatches={
+                          handleIgnoreGlossaryMismatches
+                        }
                         onHoverEnter={handleHoverEnter}
                         onHoverLeave={handleHoverLeave}
                         onFocusCell={handleFocusCell}
@@ -2298,6 +3414,7 @@ export function BilingualEditorApp({
                         }}
                         onAdoptRewrite={handleAdoptRewrite}
                         onCancelRewrite={handleCancelRewrite}
+                        onSplitPair={handleSplitPair}
                         onCopySentence={handleCopySingleSentence}
                         onInsertPairAfter={handleInsertPairAfter}
                         onMergeWithNext={handleMergeWithNext}
@@ -2323,12 +3440,26 @@ export function BilingualEditorApp({
                   <span>锁定术语 {activeGlossaryCount} 条</span>
                 </>
               )}
+              {glossaryMismatchesByPair.size > 0 && (
+                <>
+                  <span>·</span>
+                  <span style={{ color: "var(--amber-ink)" }}>
+                    术语待对齐 {glossaryMismatchesByPair.size} 句
+                  </span>
+                </>
+              )}
             </div>
             <div className="footer-tips">
-              <span>支持拖拽 .docx / .txt 到页面任意位置导入</span>
+              <span>
+                <kbd className="kbd-tag">Tab</kbd> 切换译格
+              </span>
               <span>·</span>
               <span>
-                按 <kbd className="kbd-tag">Tab</kbd> 顺序切换句对
+                <kbd className="kbd-tag">Alt + ↑/↓</kbd> 跨句跳转
+              </span>
+              <span>·</span>
+              <span>
+                <kbd className="kbd-tag">Ctrl/⌘ + Z</kbd> 撤销
               </span>
             </div>
           </footer>
@@ -2345,14 +3476,35 @@ export function BilingualEditorApp({
         onClearKey={handleClearByokKey}
       />
 
-      {toastMessage && (
+      {toast && (
         <div
           className="toast-pill"
           role="status"
           aria-live="polite"
           data-testid="toast-pill"
+          onMouseEnter={() => {
+            toastHoveredRef.current = true;
+            if (toastTimerRef.current) {
+              clearTimeout(toastTimerRef.current);
+              toastTimerRef.current = null;
+            }
+          }}
+          onMouseLeave={() => {
+            toastHoveredRef.current = false;
+            scheduleToastDismiss(2200);
+          }}
         >
-          {toastMessage}
+          <span>{toast.message}</span>
+          {toast.actionLabel && toast.onAction && (
+            <button
+              type="button"
+              data-testid="toast-undo-btn"
+              className="toast-action-btn"
+              onClick={toast.onAction}
+            >
+              {toast.actionLabel}
+            </button>
+          )}
         </div>
       )}
     </div>

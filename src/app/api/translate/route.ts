@@ -50,9 +50,8 @@ export async function POST(request: Request) {
     );
   }
 
-  const creds = resolveRequestGeminiCredentials(request);
-
   try {
+    const creds = resolveRequestGeminiCredentials(request);
     const translation = await translateSentenceWithGemini({
       text: body.text,
       sourceLang: body.sourceLang,
@@ -65,6 +64,8 @@ export async function POST(request: Request) {
       glossary: sanitizeGlossaryList(body.glossary),
       domainPreset: sanitizeDomainPreset(body.domainPreset),
       customInstruction: sanitizeCustomInstruction(body.customInstruction),
+      provider: creds.provider,
+      baseUrl: creds.baseUrl,
       apiKey: creds.apiKey,
       model: creds.model,
     });

@@ -650,14 +650,16 @@ test.describe("TranSide 英中双向对照翻译编辑器 E2E 验证", () => {
     // Live footer stats render
     await expect(page.getByTestId("manuscript-footer")).toContainText("对齐句对 7 组");
 
-    // Focused cell reveals inline quick-rewrite chips ("更自然", "更简洁", "更正式")
+    // Focused cell reveals <= 4 streamlined inline chips; clicking "改写 ▾" -> "更自然" opens inline comparison
     const s1En = page.getByTestId("input-sample-b4-s1-en");
     await s1En.click();
-    const quickNaturalChip = page
+    const topChips = page
       .getByTestId("cell-sample-b4-s1-en")
-      .locator(".cell-chip-btn", { hasText: "更自然" });
-    await expect(quickNaturalChip).toBeVisible();
-    await quickNaturalChip.click();
+      .locator(".cell-quick-bar > .cell-chip-btn, .cell-quick-bar > .cell-chip-anchor > .cell-chip-btn");
+    await expect(topChips).toHaveCount(4);
+
+    await page.getByTestId("cell-rewrite-btn-sample-b4-s1-en").click();
+    await page.getByTestId("cell-rewrite-natural-sample-b4-s1-en").click();
     await expect(page.getByTestId("rewrite-suggested-text")).toHaveText(
       "Every detail truly matters."
     );
@@ -672,11 +674,13 @@ test.describe("TranSide 英中双向对照翻译编辑器 E2E 验证", () => {
     await page.getByTestId("restore-sample-btn").click();
     await expect(page.getByTestId("sample-doc-badge")).toHaveText("双语示例文档");
 
-    // Export dropdown opens cleanly with all export options
+    // Export dropdown opens cleanly with all export options (including pure English .docx & copy)
     await page.getByTestId("export-menu-btn").click();
     await expect(page.getByTestId("export-download-bilingual-docx")).toBeVisible();
     await expect(page.getByTestId("export-download-zh-docx")).toBeVisible();
+    await expect(page.getByTestId("export-download-en-docx")).toBeVisible();
     await expect(page.getByTestId("export-copy-zh")).toBeVisible();
+    await expect(page.getByTestId("export-copy-en")).toBeVisible();
     await expect(page.getByTestId("export-copy-bilingual")).toBeVisible();
     await expect(page.getByTestId("export-download-md")).toBeVisible();
     await expect(page.getByTestId("export-download-txt")).toBeVisible();
@@ -780,14 +784,16 @@ test.describe("TranSide 英中双向对照翻译编辑器 E2E 验证", () => {
     );
     await page.getByTestId("toggle-search-btn").click();
 
-    // 4) Structural editing: Merge sample-b4-s1 with sample-b4-s2 (7 pairs -> 6 pairs), then insert (+插句 -> 7 pairs)
+    // 4) Structural editing via [⋯] overflow menu: Merge sample-b4-s1 with sample-b4-s2 (7 -> 6), then insert (+插句 -> 7)
     await page.getByTestId("input-sample-b4-s1-en").click();
+    await page.getByTestId("cell-more-btn-sample-b4-s1-en").click();
     await page.getByTestId("merge-next-sample-b4-s1-en").click();
     await expect(page.getByTestId("manuscript-footer")).toContainText(
       "对齐句对 6 组"
     );
 
     await page.getByTestId("input-sample-b4-s1-en").click();
+    await page.getByTestId("cell-more-btn-sample-b4-s1-en").click();
     await page.getByTestId("insert-after-sample-b4-s1-en").click();
     await expect(page.getByTestId("manuscript-footer")).toContainText(
       "对齐句对 7 组"
@@ -799,5 +805,213 @@ test.describe("TranSide 英中双向对照翻译编辑器 E2E 验证", () => {
     await page.getByTestId("export-download-bilingual-docx").click();
     const download = await downloadPromise;
     expect(download.suggestedFilename()).toContain("双语对照.docx");
+  });
+
+  test("9. V3 双向进化验证：粘贴中文自动中译英、分批暂停/继续、静默草稿恢复不爆红、标题原地重命名与纯英文 .docx 导出", async ({
+    page,
+  }) => {
+    let translateRequestCount = 0;
+
+    await page.route("**/api/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ configured: true, model: "gemini-2.5-flash" }),
+      });
+    });
+
+    await page.route("**/api/translate", async (route) => {
+      translateRequestCount += 1;
+      const body = route.request().postDataJSON() as {
+        text: string;
+        sourceLang: string;
+        targetLang: string;
+      };
+      // Stagger batch requests so pause/reload can intercept mid-flight cleanly
+      await new Promise((r) => setTimeout(r, 220));
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          translation:
+            body.targetLang === "en"
+              ? `[EN] ${body.text}`
+              : `【译】${body.text}`,
+        }),
+      });
+    });
+
+    await page.goto("/");
+
+    // 1) Open bidirectional paste drawer, fill Chinese sample -> auto-detects "中文 → 英文"
+    await page.getByTestId("paste-english-btn").click();
+    await page.getByTestId("fill-demo-zh-paste-btn").click();
+    await expect(page.getByTestId("paste-direction-toggle")).toContainText(
+      "中文 → 英文"
+    );
+    await page.getByTestId("start-paste-translate-btn").click();
+
+    // 5 Chinese sentences split across heading + 2 paragraphs
+    const rows = page.locator(".sentence-pair-row");
+    await expect(rows).toHaveCount(5);
+
+    // 2) Pause batch translation mid-queue
+    await expect(page.getByTestId("pause-batch-btn")).toBeVisible();
+    await page.getByTestId("pause-batch-btn").click();
+    await expect(page.getByTestId("resume-batch-btn")).toBeVisible();
+
+    // 3) Inline rename document title
+    await page.getByTestId("doc-title-badge").click();
+    await page.getByTestId("doc-title-input").fill("低温传感标定正式稿");
+    await page.getByTestId("doc-title-input").press("Enter");
+    await expect(page.getByTestId("doc-title-badge")).toContainText(
+      "低温传感标定正式稿"
+    );
+
+    // Wait for 1000ms auto-save debounce to persist draft to localStorage
+    await expect(page.getByTestId("doc-meta-summary")).toContainText(
+      "已自动保存",
+      { timeout: 3500 }
+    );
+
+    // 4) Reload page -> 0-click silent draft restoration in safe PAUSED state (no automatic requests fired on reload!)
+    await new Promise((r) => setTimeout(r, 300));
+    const countBeforeReload = translateRequestCount;
+    await page.reload();
+
+    await expect(page.getByTestId("doc-title-badge")).toContainText(
+      "低温传感标定正式稿"
+    );
+    await expect(page.getByTestId("resume-batch-btn")).toBeVisible();
+    await page.waitForTimeout(300);
+    expect(translateRequestCount).toBe(countBeforeReload);
+
+    // 5) Click "继续翻译" -> remaining zh-to-en sentences populate left English column!
+    await page.getByTestId("resume-batch-btn").click();
+    await expect(rows.nth(4).locator("textarea").nth(0)).toHaveValue(
+      "[EN] 双语逐句对齐能在定稿前消除细微歧义。",
+      { timeout: 6000 }
+    );
+
+    // 6) Export pure English Word .docx using renamed document title
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByTestId("export-menu-btn").click();
+    await page.getByTestId("export-download-en-docx").click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toBe(
+      "低温传感标定正式稿-纯英文文稿.docx"
+    );
+  });
+
+  test("10. V3 精修工作台验证：句尾无光标智能拆句、Ctrl+Z 补丁撤销/重做、删除句对悬浮 Toast 撤销、批量 TSV 术语巡检自消、Tab 无焦点陷阱与多模型 OpenRouter 预设", async ({
+    page,
+  }) => {
+    let verifyHeaders: Record<string, string> = {};
+
+    await page.route("**/api/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ configured: false, model: "gemini-2.5-flash" }),
+      });
+    });
+
+    await page.route("**/api/verify-key", async (route) => {
+      verifyHeaders = route.request().headers();
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          model: verifyHeaders["x-user-model"] || "deepseek/deepseek-chat",
+          provider: verifyHeaders["x-user-llm-provider"],
+        }),
+      });
+    });
+
+    await page.goto("/");
+
+    // 1) Tab key moves directly from EN textarea to ZH textarea (zero focus trap on .cell-quick-bar!)
+    const s1En = page.getByTestId("input-sample-b4-s1-en");
+    const s1Zh = page.getByTestId("input-sample-b4-s1-zh");
+    const s2Zh = page.getByTestId("input-sample-b4-s2-zh");
+    await s1En.click();
+    await page.keyboard.press("Tab");
+    await expect(s1Zh).toBeFocused();
+
+    // 2) Alt + ArrowDown jumps directly down to same-language cell in next row
+    await page.keyboard.press("Alt+ArrowDown");
+    await expect(s2Zh).toBeFocused();
+
+    // 3) Smart sentence split when cursor is at sentence end + pure-visitor zero-error split + Ctrl+Z / Ctrl+Shift+Z
+    const longEn = page.getByTestId("input-sample-b2-s1-en");
+    await longEn.click();
+    await page.getByTestId("split-pair-sample-b2-s1-en").click();
+    await expect(page.getByTestId("manuscript-footer")).toContainText(
+      "对齐句对 8 组"
+    );
+
+    // Undo via Ctrl+Z -> back to 7 pairs; Redo via Ctrl+Shift+Z -> 8 pairs; Undo -> 7 pairs
+    await page.keyboard.press("Control+z");
+    await expect(page.getByTestId("manuscript-footer")).toContainText(
+      "对齐句对 7 组"
+    );
+    await page.keyboard.press("Control+Shift+Z");
+    await expect(page.getByTestId("manuscript-footer")).toContainText(
+      "对齐句对 8 组"
+    );
+    await page.keyboard.press("Control+z");
+    await expect(page.getByTestId("manuscript-footer")).toContainText(
+      "对齐句对 7 组"
+    );
+
+    // 4) Non-empty sentence delete via [⋯] -> hover-pausable Toast [撤销] restores sentence immediately
+    await s1En.click();
+    await page.getByTestId("cell-more-btn-sample-b4-s1-en").click();
+    await page.getByTestId("delete-pair-sample-b4-s1-en").click();
+    await expect(page.getByTestId("manuscript-footer")).toContainText(
+      "对齐句对 6 组"
+    );
+    await page.getByTestId("toast-pill").hover();
+    await page.getByTestId("toast-undo-btn").click();
+    await expect(page.getByTestId("manuscript-footer")).toContainText(
+      "对齐句对 7 组"
+    );
+    await expect(page.getByTestId("input-sample-b4-s1-en")).toHaveValue(
+      "Every detail matters."
+    );
+
+    // 5) Bulk TSV glossary paste -> live mismatch hint on sample-b2-s1 -> auto-disappears when user edits Chinese to match!
+    await page.getByTestId("glossary-btn").click();
+    await page.getByTestId("toggle-bulk-glossary-btn").click();
+    await page
+      .getByTestId("bulk-glossary-textarea")
+      .fill("English\tChinese\ncalibration log\t标定日志\nC++\tC++语言");
+    await page.getByTestId("confirm-bulk-glossary-btn").click();
+
+    const mismatchHint = page.getByTestId("glossary-hint-sample-b2-s1");
+    await expect(mismatchHint).toBeVisible();
+    await expect(mismatchHint).toContainText("calibration log → 标定日志");
+
+    // Manually update "校准日志" -> "标定日志" in sample-b2-s1 Chinese cell -> mismatch hint vanishes immediately!
+    const b2s1Zh = page.getByTestId("input-sample-b2-s1-zh");
+    const oldZh = await b2s1Zh.inputValue();
+    await b2s1Zh.fill(oldZh.replace("校准日志", "标定日志"));
+    await expect(mismatchHint).toHaveCount(0);
+
+    // 6) Multi-vendor BYOK modal: switch to OpenRouter preset (model with '/') and verify connection headers
+    await page.getByTestId("api-settings-btn").click();
+    await page.getByTestId("vendor-preset-openrouter").click();
+    await page.getByTestId("byok-api-key-input").fill("sk-or-v1-test-key");
+    await page.getByTestId("verify-byok-btn").click();
+    await expect(page.getByTestId("verify-key-feedback")).toContainText(
+      "连接成功"
+    );
+    expect(verifyHeaders["x-user-llm-provider"]).toBe("openai-compatible");
+    expect(verifyHeaders["x-user-base-url"]).toBe(
+      "https://openrouter.ai/api/v1"
+    );
+    expect(verifyHeaders["x-user-model"]).toBe("deepseek/deepseek-chat");
+    expect(verifyHeaders["x-user-api-key"]).toBe("sk-or-v1-test-key");
   });
 });

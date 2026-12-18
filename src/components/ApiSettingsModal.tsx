@@ -3,18 +3,19 @@
 import React, { useState } from "react";
 import {
   DOMAIN_PRESET_LABELS,
+  LLM_VENDOR_PRESETS,
   type ApiErrorPayload,
   type CustomClientSettings,
   type DomainPreset,
+  type LlmVendorPreset,
 } from "@/lib/types";
 
-const PRESET_MODELS = [
-  { id: "gemini-2.5-flash", label: "gemini-2.5-flash（推荐 · 速度与质量均衡）" },
-  {
-    id: "gemini-2.5-flash-lite",
-    label: "gemini-2.5-flash-lite（极速 · 免费额度更宽裕）",
-  },
-  { id: "gemini-2.5-pro", label: "gemini-2.5-pro（高精度复杂长句）" },
+const VENDOR_ORDER: LlmVendorPreset[] = [
+  "gemini",
+  "deepseek",
+  "openai",
+  "qwen",
+  "openrouter",
 ];
 
 const DOMAIN_OPTIONS: DomainPreset[] = [
@@ -42,17 +43,36 @@ export function ApiSettingsModal({
   onSave,
   onClearKey,
 }: ApiSettingsModalProps) {
+  const initialVendor: LlmVendorPreset =
+    initialSettings.vendorPreset &&
+    LLM_VENDOR_PRESETS[initialSettings.vendorPreset]
+      ? initialSettings.vendorPreset
+      : "gemini";
+  const initialPresetMeta = LLM_VENDOR_PRESETS[initialVendor];
+
+  const [vendorPreset, setVendorPreset] =
+    useState<LlmVendorPreset>(initialVendor);
   const [apiKey, setApiKey] = useState<string>(initialSettings.apiKey);
   const [showKey, setShowKey] = useState<boolean>(false);
   const [model, setModel] = useState<string>(
-    initialSettings.model || "gemini-2.5-flash"
+    initialSettings.model || initialPresetMeta.models[0].id
   );
   const [customModelMode, setCustomModelMode] = useState<boolean>(
     () =>
-      !PRESET_MODELS.some(
-        (m) => m.id === (initialSettings.model || "gemini-2.5-flash")
+      !initialPresetMeta.models.some(
+        (m) => m.id === (initialSettings.model || initialPresetMeta.models[0].id)
       )
   );
+  const [baseUrl, setBaseUrl] = useState<string>(
+    initialSettings.baseUrl || initialPresetMeta.defaultBaseUrl
+  );
+  const [showAdvancedBaseUrl, setShowAdvancedBaseUrl] = useState<boolean>(
+    () =>
+      initialPresetMeta.provider === "openai-compatible" &&
+      Boolean(initialSettings.baseUrl) &&
+      initialSettings.baseUrl !== initialPresetMeta.defaultBaseUrl
+  );
+
   const [rememberInBrowser, setRememberInBrowser] = useState<boolean>(
     initialSettings.rememberInBrowser
   );
@@ -71,12 +91,43 @@ export function ApiSettingsModal({
 
   if (!isOpen) return null;
 
+  const activeMeta = LLM_VENDOR_PRESETS[vendorPreset];
+  const activeProvider = activeMeta.provider;
+
+  const handleSelectVendor = (nextVendor: LlmVendorPreset) => {
+    const meta = LLM_VENDOR_PRESETS[nextVendor];
+    setVendorPreset(nextVendor);
+    setModel(meta.models[0].id);
+    setCustomModelMode(false);
+    setBaseUrl(meta.defaultBaseUrl);
+    setShowAdvancedBaseUrl(false);
+    setVerifyResult(null);
+  };
+
+  const sanitizeKeyInput = (raw: string) =>
+    raw.replace(/[\u200B-\u200D\uFEFF\u3000]/g, "").trim();
+
   const handleVerify = async () => {
-    const trimmedKey = apiKey.trim();
-    if (!trimmedKey && !serverHasDefaultKey) {
+    const trimmedKey = sanitizeKeyInput(apiKey);
+    const cleanedModel = sanitizeKeyInput(model);
+    const canUseServerDefault =
+      activeProvider === "gemini" && serverHasDefaultKey;
+
+    if (!trimmedKey && !canUseServerDefault) {
       setVerifyResult({
         ok: false,
-        message: "请先粘贴你的 Gemini API Key 再点击“测试连接”。",
+        message: `请先粘贴你的 ${activeMeta.label} API Key 再点击“测试连接”。`,
+      });
+      return;
+    }
+
+    if (
+      (trimmedKey && !/^[\x20-\x7E]*$/.test(trimmedKey)) ||
+      (cleanedModel && !/^[\x20-\x7E]*$/.test(cleanedModel))
+    ) {
+      setVerifyResult({
+        ok: false,
+        message: "API Key 或模型名称包含非英文字符，请核对后重新粘贴纯文本密钥。",
       });
       return;
     }
@@ -84,9 +135,29 @@ export function ApiSettingsModal({
     setVerifying(true);
     setVerifyResult(null);
     try {
-      const headers: Record<string, string> = {};
-      if (trimmedKey) headers["x-user-gemini-key"] = trimmedKey;
-      if (model.trim()) headers["x-user-gemini-model"] = model.trim();
+      const headers: Record<string, string> = {
+        "x-user-llm-provider": activeProvider,
+      };
+      if (trimmedKey) {
+        headers["x-user-api-key"] = trimmedKey;
+        if (activeProvider === "gemini") {
+          headers["x-user-gemini-key"] = trimmedKey;
+        }
+      }
+      if (cleanedModel) {
+        headers["x-user-model"] = cleanedModel;
+        if (activeProvider === "gemini") {
+          headers["x-user-gemini-model"] = cleanedModel;
+        }
+      }
+      if (activeProvider === "openai-compatible") {
+        const effectiveUrl = sanitizeKeyInput(
+          baseUrl || activeMeta.defaultBaseUrl
+        );
+        if (effectiveUrl && /^[\x20-\x7E]*$/.test(effectiveUrl)) {
+          headers["x-user-base-url"] = effectiveUrl;
+        }
+      }
 
       const res = await fetch("/api/verify-key", {
         method: "POST",
@@ -108,7 +179,7 @@ export function ApiSettingsModal({
         const data = (await res.json()) as { model?: string };
         setVerifyResult({
           ok: true,
-          message: `连接成功！模型 ${data.model ?? model} 已就绪，可正常进行双向互译、改写与查错字。`,
+          message: `连接成功！${activeMeta.label} 模型 ${data.model ?? model} 已就绪，可进行双向互译、改写与查错字。`,
         });
       }
     } catch {
@@ -123,9 +194,16 @@ export function ApiSettingsModal({
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    const effectiveBaseUrl =
+      activeProvider === "openai-compatible"
+        ? sanitizeKeyInput(baseUrl) || activeMeta.defaultBaseUrl
+        : "";
     onSave({
-      apiKey: apiKey.trim(),
-      model: model.trim() || "gemini-2.5-flash",
+      provider: activeProvider,
+      vendorPreset,
+      apiKey: sanitizeKeyInput(apiKey),
+      model: sanitizeKeyInput(model) || activeMeta.models[0].id,
+      baseUrl: effectiveBaseUrl,
       rememberInBrowser,
       domainPreset,
       customInstruction: customInstruction.trim(),
@@ -139,6 +217,12 @@ export function ApiSettingsModal({
       aria-modal="true"
       aria-labelledby="api-settings-modal-title"
       data-testid="api-settings-modal"
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+          e.stopPropagation();
+          onClose();
+        }
+      }}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -147,10 +231,10 @@ export function ApiSettingsModal({
         <div className="modal-header">
           <div>
             <h2 id="api-settings-modal-title" className="modal-title">
-              客定 API 与翻译偏好 (BYOK)
+              客定 API 与多模型偏好 (BYOK)
             </h2>
             <p className="modal-subtitle">
-              使用你自己的 Gemini API 密钥与领域偏好，独立配额、互不干扰。密钥仅通过加密请求头转发至接口，服务端绝不落盘或记录日志。
+              一键切换主流大模型与领域文风。密钥仅通过 HTTPS 请求头转发，服务端绝不落盘或记录日志。
             </p>
           </div>
           <button
@@ -165,17 +249,42 @@ export function ApiSettingsModal({
 
         <div className="form-section">
           <div className="form-field">
+            <span className="form-label">选择模型厂商</span>
+            <div
+              className="vendor-pills-row"
+              role="group"
+              aria-label="模型厂商预设"
+            >
+              {VENDOR_ORDER.map((vid) => {
+                const meta = LLM_VENDOR_PRESETS[vid];
+                return (
+                  <button
+                    key={vid}
+                    type="button"
+                    data-testid={`vendor-preset-${vid}`}
+                    data-selected={vendorPreset === vid ? "true" : "false"}
+                    className="domain-pill"
+                    onClick={() => handleSelectVendor(vid)}
+                  >
+                    {meta.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="form-field">
             <div className="form-label-row">
               <label htmlFor="byok-api-key-input" className="form-label">
-                你的 Gemini API Key
+                你的 {activeMeta.label} API Key
               </label>
               <a
-                href="https://aistudio.google.com/apikey"
+                href={activeMeta.keyPortalUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="form-link"
               >
-                前往 Google AI Studio 免费获取 ↗
+                {activeMeta.keyPortalLabel}
               </a>
             </div>
             <div className="input-row">
@@ -187,9 +296,9 @@ export function ApiSettingsModal({
                 spellCheck={false}
                 className="text-input"
                 placeholder={
-                  serverHasDefaultKey
-                    ? "留空则使用站点默认密钥，填入则优先使用你的密钥…"
-                    : "粘贴 AIza... 开头的 Gemini API Key"
+                  activeProvider === "gemini" && serverHasDefaultKey
+                    ? "留空则使用站点默认 Gemini 密钥，填入则优先使用你的密钥…"
+                    : activeMeta.keyPlaceholder
                 }
                 value={apiKey}
                 onChange={(e) => {
@@ -215,9 +324,11 @@ export function ApiSettingsModal({
                 {verifying ? "验证中…" : "测试连接"}
               </button>
             </div>
-            <p className="form-hint">
-              提示：Google AI Studio 提供的免费层（Free Tier）无需绑定信用卡，日常文档互译、改写与错字检查即可零成本使用。
-            </p>
+            {activeProvider === "gemini" && (
+              <p className="form-hint">
+                提示：Google AI Studio 免费层无需绑卡即可申请，日常文档双向互译与校对可零成本使用。
+              </p>
+            )}
           </div>
 
           {verifyResult && (
@@ -231,34 +342,33 @@ export function ApiSettingsModal({
             </div>
           )}
 
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              data-testid="remember-key-checkbox"
-              checked={rememberInBrowser}
-              onChange={(e) => setRememberInBrowser(e.target.checked)}
-            />
-            <span>
-              <strong>在此浏览器本机记住我的密钥与偏好</strong>
-              <br />
-              <span>
-                默认不勾选（仅保存在当前标签页内存中，关闭页面即自动销毁）；在个人设备上可勾选免重复输入。
-              </span>
-            </span>
-          </label>
-
           <div className="form-field">
             <div className="form-label-row">
               <label htmlFor="byok-model-select" className="form-label">
                 调用模型选择
               </label>
-              <button
-                type="button"
-                className="btn btn-ghost btn-xs"
-                onClick={() => setCustomModelMode((prev) => !prev)}
-              >
-                {customModelMode ? "切换预设列表" : "手动输入模型名"}
-              </button>
+              <div style={{ display: "inline-flex", gap: "8px" }}>
+                {activeProvider === "openai-compatible" && (
+                  <button
+                    type="button"
+                    data-testid="toggle-custom-baseurl-btn"
+                    className="btn btn-ghost btn-xs"
+                    onClick={() => setShowAdvancedBaseUrl((prev) => !prev)}
+                  >
+                    {showAdvancedBaseUrl
+                      ? "收起代理地址 ▴"
+                      : "自定义代理地址（高级）▾"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="toggle-custom-model-btn"
+                  className="btn btn-ghost btn-xs"
+                  onClick={() => setCustomModelMode((prev) => !prev)}
+                >
+                  {customModelMode ? "切换预设列表" : "手动输入模型名"}
+                </button>
+              </div>
             </div>
 
             {customModelMode ? (
@@ -267,7 +377,7 @@ export function ApiSettingsModal({
                 data-testid="byok-custom-model-input"
                 type="text"
                 className="text-input"
-                placeholder="例如 gemini-2.5-flash"
+                placeholder={`例如 ${activeMeta.models[0].id}`}
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
               />
@@ -279,18 +389,57 @@ export function ApiSettingsModal({
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
               >
-                {PRESET_MODELS.map((m) => (
+                {activeMeta.models.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.label}
                   </option>
                 ))}
               </select>
             )}
+
+            {activeProvider === "openai-compatible" && showAdvancedBaseUrl && (
+              <div style={{ marginTop: "6px" }}>
+                <input
+                  id="byok-base-url-input"
+                  data-testid="byok-base-url-input"
+                  type="url"
+                  className="text-input"
+                  placeholder={activeMeta.defaultBaseUrl}
+                  value={baseUrl}
+                  onChange={(e) => {
+                    setBaseUrl(e.target.value);
+                    setVerifyResult(null);
+                  }}
+                />
+                <p className="form-hint" style={{ marginTop: "4px" }}>
+                  默认已填官方 HTTPS 接口地址（仅支持受信任的 HTTPS 官方大模型网关域名）。
+                </p>
+              </div>
+            )}
           </div>
+
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              data-testid="remember-key-checkbox"
+              checked={rememberInBrowser}
+              onChange={(e) => setRememberInBrowser(e.target.checked)}
+            />
+            <span>
+              <strong>在此浏览器本机记住我的密钥与偏好</strong>{" "}
+              <span style={{ color: "var(--ink-muted)" }}>
+                （默认不勾选，仅存当前标签页内存，关闭即销毁）
+              </span>
+            </span>
+          </label>
 
           <div className="form-field">
             <span className="form-label">客定领域文风</span>
-            <div className="domain-pills-row" role="group" aria-label="领域文风">
+            <div
+              className="domain-pills-row"
+              role="group"
+              aria-label="领域文风"
+            >
               {DOMAIN_OPTIONS.map((opt) => (
                 <button
                   key={opt}
@@ -343,11 +492,7 @@ export function ApiSettingsModal({
             )}
           </div>
           <div style={{ display: "flex", gap: "8px" }}>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={onClose}
-            >
+            <button type="button" className="btn btn-sm" onClick={onClose}>
               取消
             </button>
             <button

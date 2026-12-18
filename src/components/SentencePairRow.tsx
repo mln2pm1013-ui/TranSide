@@ -2,6 +2,7 @@
 
 import React from "react";
 import type { ExtendedSentencePair } from "@/lib/editorState";
+import type { GlossaryMismatch } from "@/lib/glossaryMatcher";
 import {
   REWRITE_STYLE_LABELS,
   type Language,
@@ -10,7 +11,7 @@ import {
   type TranslationDirection,
   type TypoIssue,
 } from "@/lib/types";
-import { SentenceCell } from "./SentenceCell";
+import { SentenceCell, type CellSubmenuKind } from "./SentenceCell";
 
 const REWRITE_STYLES: RewriteStyle[] = ["natural", "concise", "formal"];
 
@@ -23,15 +24,25 @@ export interface SentencePairRowProps {
   isHovered: boolean;
   isActive: boolean;
   focusedLang: Language | null;
+  activeCellSubmenuKey: string | null;
+  onToggleCellSubmenu: (
+    pairId: string,
+    lang: Language,
+    submenu: CellSubmenuKind | null
+  ) => void;
   batchCompletedCount: number;
   batchTotalCount: number;
+  batchPaused: boolean;
   enTypoIssues: TypoIssue[];
   zhTypoIssues: TypoIssue[];
+  glossaryMismatches: GlossaryMismatch[];
   openTypoId: string | null;
   rewriteProposal: RewriteProposal | null;
   onOpenTypo: (issueId: string | null) => void;
   onApplyTypo: (issueId: string) => void;
   onIgnoreTypo: (issueId: string) => void;
+  onRetranslateForGlossary: (pairId: string) => void;
+  onIgnoreGlossaryMismatches: (pairId: string, entryIds: string[]) => void;
   onHoverEnter: (pairId: string) => void;
   onHoverLeave: (pairId: string) => void;
   onFocusCell: (pairId: string, lang: Language) => void;
@@ -60,10 +71,26 @@ export interface SentencePairRowProps {
   ) => void;
   onAdoptRewrite: () => void;
   onCancelRewrite: () => void;
+  onSplitPair: (
+    pairId: string,
+    lang: Language,
+    cursorOffset: number | null
+  ) => void;
   onCopySentence: (text: string, lang: Language) => void;
   onInsertPairAfter: (pairId: string) => void;
   onMergeWithNext: (pairId: string) => void;
   onDeletePair: (pairId: string) => void;
+}
+
+function parseOpenSubmenuForCell(
+  activeKey: string | null,
+  pairId: string,
+  lang: Language
+): CellSubmenuKind | null {
+  if (!activeKey) return null;
+  if (activeKey === `${pairId}:${lang}:rewrite`) return "rewrite";
+  if (activeKey === `${pairId}:${lang}:more`) return "more";
+  return null;
 }
 
 export function SentencePairRow({
@@ -75,15 +102,21 @@ export function SentencePairRow({
   isHovered,
   isActive,
   focusedLang,
+  activeCellSubmenuKey,
+  onToggleCellSubmenu,
   batchCompletedCount,
   batchTotalCount,
+  batchPaused,
   enTypoIssues,
   zhTypoIssues,
+  glossaryMismatches,
   openTypoId,
   rewriteProposal,
   onOpenTypo,
   onApplyTypo,
   onIgnoreTypo,
+  onRetranslateForGlossary,
+  onIgnoreGlossaryMismatches,
   onHoverEnter,
   onHoverLeave,
   onFocusCell,
@@ -96,23 +129,51 @@ export function SentencePairRow({
   onRequestRewriteStyle,
   onAdoptRewrite,
   onCancelRewrite,
+  onSplitPair,
   onCopySentence,
   onInsertPairAfter,
   onMergeWithNext,
   onDeletePair,
 }: SentencePairRowProps) {
   const isConflict = pair.status === "conflict";
+  const dir: TranslationDirection = pair.activeDirection ?? "en-to-zh";
+
+  const enPlaceholder =
+    pair.status === "queued" && dir === "zh-to-en"
+      ? batchPaused
+        ? "待翻译英文（可点击上方“继续翻译”或直接手写）…"
+        : batchTotalCount > 0
+          ? `等待分批英译（已完成 ${batchCompletedCount}/${batchTotalCount}）…`
+          : "等待翻译为英文…"
+      : pair.status === "translating" && dir === "zh-to-en" && !pair.en
+        ? "正在生成英文译文…"
+        : "点击输入英文句子…";
+
   const zhPlaceholder =
-    pair.status === "queued"
-      ? batchTotalCount > 0
-        ? `等待分批翻译（已完成 ${batchCompletedCount}/${batchTotalCount}）…`
-        : "等待翻译…"
-      : pair.status === "translating" && !pair.zh
+    pair.status === "queued" && dir === "en-to-zh"
+      ? batchPaused
+        ? "待翻译中文（可点击上方“继续翻译”或直接手写）…"
+        : batchTotalCount > 0
+          ? `等待分批翻译（已完成 ${batchCompletedCount}/${batchTotalCount}）…`
+          : "等待翻译…"
+      : pair.status === "translating" && dir === "en-to-zh" && !pair.zh
         ? "正在生成译文…"
         : "点击输入中文译文…";
 
   const formattedIndex =
     sentenceIndex < 10 ? `0${sentenceIndex}` : `${sentenceIndex}`;
+
+  const enSubmenu = parseOpenSubmenuForCell(
+    activeCellSubmenuKey,
+    pair.id,
+    "en"
+  );
+  const zhSubmenu = parseOpenSubmenuForCell(
+    activeCellSubmenuKey,
+    pair.id,
+    "zh"
+  );
+  const hasOpenMenu = enSubmenu !== null || zhSubmenu !== null;
 
   return (
     <div
@@ -121,6 +182,7 @@ export function SentencePairRow({
       data-pair-id={pair.id}
       data-hovered={isHovered ? "true" : "false"}
       data-active={isActive ? "true" : "false"}
+      data-menu-open={hasOpenMenu ? "true" : "false"}
       data-conflict={isConflict ? "true" : "false"}
       data-search-dimmed={isSearchHidden ? "true" : "false"}
       className="sentence-pair-row"
@@ -134,9 +196,12 @@ export function SentencePairRow({
         pairId={pair.id}
         lang="en"
         text={pair.en}
+        placeholder={enPlaceholder}
         isFocusedCell={focusedLang === "en"}
         hasNextInBlock={hasNextInBlock}
         canDeletePair={canDeletePair}
+        openCellSubmenu={enSubmenu}
+        onToggleCellSubmenu={onToggleCellSubmenu}
         typoIssues={enTypoIssues}
         openTypoId={openTypoId}
         onOpenTypo={onOpenTypo}
@@ -149,6 +214,7 @@ export function SentencePairRow({
         onCompositionStartCell={onCompositionStartCell}
         onCompositionEndCell={onCompositionEndCell}
         onQuickRewrite={onRequestRewriteStyle}
+        onSplitPair={onSplitPair}
         onCopySentence={onCopySentence}
         onInsertPairAfter={onInsertPairAfter}
         onMergeWithNext={onMergeWithNext}
@@ -163,6 +229,8 @@ export function SentencePairRow({
         isFocusedCell={focusedLang === "zh"}
         hasNextInBlock={hasNextInBlock}
         canDeletePair={canDeletePair}
+        openCellSubmenu={zhSubmenu}
+        onToggleCellSubmenu={onToggleCellSubmenu}
         typoIssues={zhTypoIssues}
         openTypoId={openTypoId}
         onOpenTypo={onOpenTypo}
@@ -175,11 +243,53 @@ export function SentencePairRow({
         onCompositionStartCell={onCompositionStartCell}
         onCompositionEndCell={onCompositionEndCell}
         onQuickRewrite={onRequestRewriteStyle}
+        onSplitPair={onSplitPair}
         onCopySentence={onCopySentence}
         onInsertPairAfter={onInsertPairAfter}
         onMergeWithNext={onMergeWithNext}
         onDeletePair={onDeletePair}
       />
+
+      {pair.status === "idle" && glossaryMismatches.length > 0 && (
+        <div
+          className="pair-glossary-hint"
+          data-testid={`glossary-hint-${pair.id}`}
+        >
+          <span>
+            术语待对齐：
+            {glossaryMismatches
+              .map((m) => `${m.en} → ${m.zh}`)
+              .join("；")}
+          </span>
+          <div className="pair-glossary-hint-actions">
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid={`retranslate-glossary-${pair.id}`}
+              className="btn btn-xs"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onRetranslateForGlossary(pair.id)}
+            >
+              按术语重译
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid={`ignore-glossary-${pair.id}`}
+              className="btn btn-ghost btn-xs"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() =>
+                onIgnoreGlossaryMismatches(
+                  pair.id,
+                  glossaryMismatches.map((m) => m.entryId)
+                )
+              }
+            >
+              忽略
+            </button>
+          </div>
+        </div>
+      )}
 
       {pair.status !== "idle" && (
         <div
@@ -196,8 +306,12 @@ export function SentencePairRow({
           {pair.status === "queued" && (
             <span className="status-label-queued">
               <span>
-                等待分批翻译 · 当前进度 {batchCompletedCount}/
-                {Math.max(batchTotalCount, 1)}
+                {batchPaused
+                  ? "已分句待译（配置 API 或点击上方“继续翻译”后自动补齐）"
+                  : `等待分批翻译 · 当前进度 ${batchCompletedCount}/${Math.max(
+                      batchTotalCount,
+                      1
+                    )}`}
               </span>
             </span>
           )}

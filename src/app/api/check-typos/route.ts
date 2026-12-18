@@ -44,11 +44,12 @@ export async function POST(request: Request) {
     }
   }
 
-  const creds = resolveRequestGeminiCredentials(request);
-
   try {
+    const creds = resolveRequestGeminiCredentials(request);
     const issues = await checkTyposWithGemini({
       items: sanitizedItems,
+      provider: creds.provider,
+      baseUrl: creds.baseUrl,
       apiKey: creds.apiKey,
       model: creds.model,
     });
