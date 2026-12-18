@@ -89,6 +89,21 @@ export function ApiSettingsModal({
     message: string;
   } | null>(null);
 
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const prevFocused = document.activeElement as HTMLElement | null;
+    const frame = requestAnimationFrame(() => {
+      const inputEl = document.getElementById(
+        "byok-api-key-input"
+      ) as HTMLInputElement | null;
+      inputEl?.focus();
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      prevFocused?.focus?.();
+    };
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
   const activeMeta = LLM_VENDOR_PRESETS[vendorPreset];

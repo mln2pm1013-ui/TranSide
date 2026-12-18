@@ -12,12 +12,17 @@ import type {
   SentencePair,
 } from "./types";
 
+export const MAX_UPLOAD_FILE_BYTES = 15 * 1024 * 1024; // 15 MB raw file limit
+export const MAX_DOCX_XML_CHARS = 8_000_000; // 8M chars decompressed XML bomb guard
+export const MAX_DOCUMENT_SENTENCE_PAIRS = 3_000; // DOM responsiveness cap per manuscript
+
 export type DocParseErrorCode =
   | "LEGACY_DOC"
   | "UNSUPPORTED_FORMAT"
   | "INVALID_UTF8"
   | "CORRUPT_DOCX"
-  | "EMPTY_DOCUMENT";
+  | "EMPTY_DOCUMENT"
+  | "FILE_TOO_LARGE";
 
 export class DocParseError extends Error {
   readonly code: DocParseErrorCode;
@@ -99,6 +104,7 @@ export function buildDocumentFromRawBlocks(
   const direction = sourceLang === "zh" ? "zh-to-en" : "en-to-zh";
 
   const blocks: DocumentBlock[] = [];
+  let totalPairs = 0;
 
   rawBlocks.forEach((raw, blockIndex) => {
     const cleaned = raw.text.replace(/\s+/g, " ").trim();
@@ -111,6 +117,14 @@ export function buildDocumentFromRawBlocks(
         ? splitChineseSentences(cleaned)
         : splitEnglishSentences(cleaned);
     if (sentences.length === 0) return;
+
+    totalPairs += sentences.length;
+    if (totalPairs > MAX_DOCUMENT_SENTENCE_PAIRS) {
+      throw new DocParseError(
+        "FILE_TOO_LARGE",
+        `单篇文稿超出 ${MAX_DOCUMENT_SENTENCE_PAIRS} 句上限，建议按章节拆分后再导入以保证流畅的对照编辑体验。`
+      );
+    }
 
     const blockId = `${docId}-b${blockIndex + 1}`;
     const pairs: SentencePair[] = sentences.map((sentence, sentIndex) => ({
@@ -470,6 +484,13 @@ export async function parseDocxBytes(
   filename = "document.docx",
   options?: { sourceLang?: Language }
 ): Promise<BilingualDocument> {
+  if (bytes.byteLength > MAX_UPLOAD_FILE_BYTES) {
+    throw new DocParseError(
+      "FILE_TOO_LARGE",
+      "上传的文档体积超过 15 MB 上限，请压缩图片或按章节拆分后再上传。"
+    );
+  }
+
   if (hasOle2Signature(bytes)) {
     throw new DocParseError(
       "LEGACY_DOC",
@@ -496,11 +517,24 @@ export async function parseDocxBytes(
   }
 
   const stylesFile = zip.file("word/styles.xml");
-  const stylesMap = stylesFile
-    ? parseStylesMap(await stylesFile.async("string"))
+  const stylesXml = stylesFile ? await stylesFile.async("string") : "";
+  if (stylesXml.length > MAX_DOCX_XML_CHARS) {
+    throw new DocParseError(
+      "FILE_TOO_LARGE",
+      "该 .docx 样式表体积异常过大，已中止解析以保护浏览器响应。"
+    );
+  }
+  const stylesMap = stylesXml
+    ? parseStylesMap(stylesXml)
     : new Map<string, BlockType>();
 
   const documentXml = await docXmlFile.async("string");
+  if (documentXml.length > MAX_DOCX_XML_CHARS) {
+    throw new DocParseError(
+      "FILE_TOO_LARGE",
+      "该 .docx 解压后的正文 XML 超过安全上限，请按章节拆分后上传。"
+    );
+  }
   const tree = parseXmlTree(documentXml);
 
   const rawBlocks: RawBlock[] = [];
@@ -540,6 +574,13 @@ export async function parseUploadedFile(
   filename: string,
   bytes: Uint8Array
 ): Promise<BilingualDocument> {
+  if (bytes.byteLength > MAX_UPLOAD_FILE_BYTES) {
+    throw new DocParseError(
+      "FILE_TOO_LARGE",
+      "上传的文件体积超过 15 MB 上限，请拆分文稿后再导入。"
+    );
+  }
+
   const trimmedName = filename.trim();
 
   if (isLegacyDocFilename(trimmedName) || hasOle2Signature(bytes)) {

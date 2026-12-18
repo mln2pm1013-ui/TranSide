@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { guardApiPostRequest, readBoundedJsonBody } from "@/lib/apiSecurity";
 import {
   GeminiServiceError,
   resolveRequestGeminiCredentials,
@@ -8,6 +9,10 @@ import {
   translateSentenceWithGemini,
 } from "@/lib/geminiServer";
 import type { Language } from "@/lib/types";
+
+const MAX_TRANSLATE_BODY_BYTES = 64_000;
+const MAX_SENTENCE_CHARS = 5_000;
+const MAX_CONTEXT_CHARS = 2_500;
 
 interface TranslateRequestBody {
   text?: unknown;
@@ -26,19 +31,32 @@ function isLanguage(val: unknown): val is Language {
 }
 
 export async function POST(request: Request) {
-  let body: TranslateRequestBody;
-  try {
-    body = (await request.json()) as TranslateRequestBody;
-  } catch {
-    return NextResponse.json(
-      { code: "BAD_REQUEST", error: "请求体不是有效的 JSON。" },
-      { status: 400, headers: { "Cache-Control": "no-store" } }
-    );
-  }
+  const guardErr = guardApiPostRequest(request, {
+    bucket: "translate",
+    limitPerMinute: 120,
+  });
+  if (guardErr) return guardErr;
+
+  const parsed = await readBoundedJsonBody<TranslateRequestBody>(
+    request,
+    MAX_TRANSLATE_BODY_BYTES
+  );
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.data;
 
   if (typeof body.text !== "string") {
     return NextResponse.json(
       { code: "BAD_REQUEST", error: "缺少待翻译文本字段 text。" },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  if (body.text.length > MAX_SENTENCE_CHARS) {
+    return NextResponse.json(
+      {
+        code: "BAD_REQUEST",
+        error: `单句文本长度不能超过 ${MAX_SENTENCE_CHARS} 个字符，请先将长段拆分为多句。`,
+      },
       { status: 400, headers: { "Cache-Control": "no-store" } }
     );
   }
@@ -57,9 +75,13 @@ export async function POST(request: Request) {
       sourceLang: body.sourceLang,
       targetLang: body.targetLang,
       contextBefore:
-        typeof body.contextBefore === "string" ? body.contextBefore : undefined,
+        typeof body.contextBefore === "string"
+          ? body.contextBefore.slice(0, MAX_CONTEXT_CHARS)
+          : undefined,
       contextAfter:
-        typeof body.contextAfter === "string" ? body.contextAfter : undefined,
+        typeof body.contextAfter === "string"
+          ? body.contextAfter.slice(0, MAX_CONTEXT_CHARS)
+          : undefined,
       isHeading: Boolean(body.isHeading),
       glossary: sanitizeGlossaryList(body.glossary),
       domainPreset: sanitizeDomainPreset(body.domainPreset),

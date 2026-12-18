@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { guardApiPostRequest, readBoundedJsonBody } from "@/lib/apiSecurity";
 import {
   checkTyposWithGemini,
   GeminiServiceError,
@@ -6,24 +7,41 @@ import {
   type TypoCheckPairInput,
 } from "@/lib/geminiServer";
 
+const MAX_TYPO_BODY_BYTES = 96_000;
+const MAX_TYPO_ITEMS_PER_BATCH = 25;
+const MAX_TYPO_CELL_CHARS = 5_000;
+
 interface CheckTyposBody {
   items?: unknown;
 }
 
 export async function POST(request: Request) {
-  let body: CheckTyposBody;
-  try {
-    body = (await request.json()) as CheckTyposBody;
-  } catch {
-    return NextResponse.json(
-      { code: "BAD_REQUEST", error: "请求体不是有效的 JSON。" },
-      { status: 400, headers: { "Cache-Control": "no-store" } }
-    );
-  }
+  const guardErr = guardApiPostRequest(request, {
+    bucket: "check-typos",
+    limitPerMinute: 35,
+  });
+  if (guardErr) return guardErr;
+
+  const parsed = await readBoundedJsonBody<CheckTyposBody>(
+    request,
+    MAX_TYPO_BODY_BYTES
+  );
+  if (!parsed.ok) return parsed.response;
+  const body = parsed.data;
 
   if (!Array.isArray(body.items)) {
     return NextResponse.json(
       { code: "BAD_REQUEST", error: "请求参数 items 必须是句对数组。" },
+      { status: 400, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+
+  if (body.items.length > MAX_TYPO_ITEMS_PER_BATCH) {
+    return NextResponse.json(
+      {
+        code: "BAD_REQUEST",
+        error: `单次错字检查批次不能超过 ${MAX_TYPO_ITEMS_PER_BATCH} 句对。`,
+      },
       { status: 400, headers: { "Cache-Control": "no-store" } }
     );
   }
@@ -36,10 +54,21 @@ export async function POST(request: Request) {
       typeof (raw as Record<string, unknown>).pairId === "string"
     ) {
       const rec = raw as Record<string, unknown>;
+      const en = typeof rec.en === "string" ? rec.en : "";
+      const zh = typeof rec.zh === "string" ? rec.zh : "";
+      if (en.length > MAX_TYPO_CELL_CHARS || zh.length > MAX_TYPO_CELL_CHARS) {
+        return NextResponse.json(
+          {
+            code: "BAD_REQUEST",
+            error: `单句长度不能超过 ${MAX_TYPO_CELL_CHARS} 个字符。`,
+          },
+          { status: 400, headers: { "Cache-Control": "no-store" } }
+        );
+      }
       sanitizedItems.push({
-        pairId: rec.pairId as string,
-        en: typeof rec.en === "string" ? rec.en : "",
-        zh: typeof rec.zh === "string" ? rec.zh : "",
+        pairId: (rec.pairId as string).slice(0, 120),
+        en,
+        zh,
       });
     }
   }

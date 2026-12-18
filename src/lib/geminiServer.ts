@@ -492,6 +492,7 @@ async function callOpenAiCompatibleStructured<T>(
     } catch {
       // ignore
     }
+    const safeDetail = redactUpstreamErrorDetail(detail);
 
     const friendly =
       response.status === 401 || response.status === 403
@@ -500,7 +501,7 @@ async function callOpenAiCompatibleStructured<T>(
           ? `未找到模型 "${model}" 或接口路径不匹配，请在「客定 API」中核对模型名。`
           : response.status === 429
             ? "API 请求频率或配额触达上限（429），请稍后重试。"
-            : `模型服务返回错误（HTTP ${response.status}）${detail ? `：${detail}` : ""}`;
+            : `模型服务返回错误（HTTP ${response.status}）${safeDetail ? `：${safeDetail}` : ""}`;
     throw new GeminiServiceError("UPSTREAM_ERROR", friendly, 502);
   }
 
@@ -528,6 +529,15 @@ async function callOpenAiCompatibleStructured<T>(
       502
     );
   }
+}
+
+function redactUpstreamErrorDetail(raw: string): string {
+  if (!raw) return "";
+  return raw
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{6,}|AIza[A-Za-z0-9_-]{6,})\b/g, "[REDACTED_KEY]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 180);
 }
 
 async function callStructuredLlm<T>(
@@ -598,6 +608,7 @@ async function callStructuredLlm<T>(
     } catch {
       // ignore body parse failure
     }
+    const safeDetail = redactUpstreamErrorDetail(detail);
     const friendly =
       response.status === 400 && detail.toLowerCase().includes("api key")
         ? "所填 Gemini API Key 格式或权限无效，请在「客定 API」中核对密钥。"
@@ -607,7 +618,7 @@ async function callStructuredLlm<T>(
             ? `未找到模型 "${model}"，请在「客定 API」中切换为 gemini-2.5-flash 等可用模型。`
             : response.status === 429
               ? "Gemini API 请求频率触达限额（429），请稍等片刻后点击重试。"
-              : `Gemini 服务返回错误（HTTP ${response.status}）${detail ? `：${detail}` : ""}`;
+              : `Gemini 服务返回错误（HTTP ${response.status}）${safeDetail ? `：${safeDetail}` : ""}`;
     throw new GeminiServiceError("UPSTREAM_ERROR", friendly, 502);
   }
 

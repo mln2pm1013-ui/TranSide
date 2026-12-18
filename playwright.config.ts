@@ -1,4 +1,18 @@
+import fs from "node:fs";
 import { defineConfig } from "@playwright/test";
+
+const envChromePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH?.trim();
+const localLinuxChrome = "/usr/bin/google-chrome";
+
+// Auto-detect preinstalled Linux Chrome locally when present; otherwise use Playwright's
+// cross-platform bundled Chromium on macOS, Windows, and GitHub Actions CI.
+const resolvedExecutablePath =
+  envChromePath ||
+  (process.platform === "linux" &&
+  !process.env.CI &&
+  fs.existsSync(localLinuxChrome)
+    ? localLinuxChrome
+    : undefined);
 
 export default defineConfig({
   testDir: "./tests/e2e",
@@ -8,14 +22,20 @@ export default defineConfig({
   },
   fullyParallel: false,
   workers: 1,
-  reporter: "list",
+  reporter: process.env.CI ? [["list"], ["html", { open: "never" }]] : "list",
   use: {
     baseURL: "http://127.0.0.1:3100",
     headless: true,
     viewport: { width: 1280, height: 860 },
     launchOptions: {
-      executablePath: "/usr/bin/google-chrome",
-      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+      ...(resolvedExecutablePath
+        ? { executablePath: resolvedExecutablePath }
+        : {}),
+      args: [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+      ],
     },
   },
   webServer: {

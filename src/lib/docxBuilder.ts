@@ -7,8 +7,23 @@ export interface DocxBuildParagraph {
   text: string;
 }
 
-function escapeXml(str: string): string {
+/**
+ * Strips characters forbidden by XML 1.0 (control bytes 0x00-0x08, 0x0B, 0x0C, 0x0E-0x1F,
+ * 0xFFFE, 0xFFFF, and unpaired UTF-16 surrogates) that commonly sneak in from PDF or terminal
+ * copy-pastes and would otherwise cause Microsoft Word to report "unreadable content".
+ */
+export function sanitizeXmlText(str: string): string {
   return str
+    .replace(/[\u000B\u000C]/g, " ")
+    .replace(/[\u0000-\u0008\u000E-\u001F\uFFFE\uFFFF]/g, "")
+    .replace(
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+      ""
+    );
+}
+
+function escapeXml(str: string): string {
+  return sanitizeXmlText(str)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")

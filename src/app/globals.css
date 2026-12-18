@@ -1,5 +1,3 @@
-@import url("https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400..600;1,6..72,400&family=Noto+Sans+SC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap");
-
 :root {
   /* Archival Manuscript Palette (HSL tailored) */
   --bg-canvas: hsl(38, 26%, 95.8%);
@@ -40,13 +38,14 @@
   --danger-bg: hsl(0, 78%, 96.8%);
   --danger-border: hsl(0, 56%, 85%);
 
-  /* Typography */
-  --font-ui: "Plus Jakarta Sans", "Noto Sans SC", -apple-system,
-    BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
-    sans-serif;
-  --font-en-prose: "Newsreader", Georgia, "Times New Roman", serif;
-  --font-zh-prose: "Noto Sans SC", "PingFang SC", "Hiragino Sans GB",
-    "Microsoft YaHei", sans-serif;
+  /* Zero-External-Request Editorial Typography (instant render globally & in Mainland China) */
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
+    "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC",
+    "Microsoft YaHei", system-ui, sans-serif;
+  --font-en-prose: "Iowan Old Style", "Palatino Linotype", Palatino,
+    "Book Antiqua", Charter, Georgia, Cambria, "Times New Roman", serif;
+  --font-zh-prose: "PingFang SC", "Hiragino Sans GB", "Source Han Sans SC",
+    "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
 
   /* Spacing & Radii */
   --radius-sm: 7px;

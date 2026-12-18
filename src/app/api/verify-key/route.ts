@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { guardApiPostRequest } from "@/lib/apiSecurity";
 import {
   GeminiServiceError,
   resolveRequestGeminiCredentials,
@@ -6,6 +7,12 @@ import {
 } from "@/lib/geminiServer";
 
 export async function POST(request: Request) {
+  const guardErr = guardApiPostRequest(request, {
+    bucket: "verify-key",
+    limitPerMinute: 20,
+  });
+  if (guardErr) return guardErr;
+
   try {
     const creds = resolveRequestGeminiCredentials(request);
     const result = await verifyGeminiConnection({

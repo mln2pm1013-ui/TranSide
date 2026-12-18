@@ -595,15 +595,12 @@ test.describe("TranSide 英中双向对照翻译编辑器 E2E 验证", () => {
     );
     await page.getByTestId("typo-apply-issue-b4-s2").click();
 
-    await expect(page.getByTestId("input-sample-b4-s2-en")).toContainText(
-      ""
+    await expect(page.getByTestId("input-sample-b4-s2-en")).toHaveValue(
+      /phrasing/
     );
-    expect(
-      await page.getByTestId("input-sample-b4-s2-en").inputValue()
-    ).toContain("phrasing");
-    expect(
-      await page.getByTestId("input-sample-b4-s2-zh").inputValue()
-    ).toContain("【同步译文】");
+    await expect(page.getByTestId("input-sample-b4-s2-zh")).toHaveValue(
+      /【同步译文】/
+    );
 
     // 4) On sample-b4-s3 (which has mark2), click unmarked text to edit sentence manually -> old typo suggestion disappears!
     await page.getByTestId("proofread-sample-b4-s3-zh").click({
@@ -617,7 +614,7 @@ test.describe("TranSide 英中双向对照翻译编辑器 E2E 验证", () => {
     await expect(page.getByTestId("typo-mark-issue-b4-s3")).toHaveCount(0);
   });
 
-  test("7. 体验完善功能验证：快捷填入粘贴短文、恢复示例文稿、句内快捷改写胶囊、双栏/上下视图切换、导出菜单与实时字词统计", async ({
+  test("7. 快捷粘贴短文、恢复示例文稿、句内快捷改写操作栏、多格式导出菜单与实时字词统计", async ({
     page,
   }) => {
     await page.route("**/api/status", async (route) => {
@@ -686,7 +683,7 @@ test.describe("TranSide 英中双向对照翻译编辑器 E2E 验证", () => {
     await expect(page.getByTestId("export-download-txt")).toBeVisible();
   });
 
-  test("8. 第二版功能验证：客定 API (BYOK) 密钥连接测试与请求头透传、专业术语表锁定、全文搜索筛选、句对插入/合并与双语 .docx 导出", async ({
+  test("8. 客定 API (BYOK) 密钥连接测试与请求头透传、专业术语表锁定、全文搜索筛选、句对插入/合并与双语 .docx 导出", async ({
     page,
   }) => {
     let capturedHeaders: Record<string, string> = {};
@@ -807,7 +804,7 @@ test.describe("TranSide 英中双向对照翻译编辑器 E2E 验证", () => {
     expect(download.suggestedFilename()).toContain("双语对照.docx");
   });
 
-  test("9. V3 双向进化验证：粘贴中文自动中译英、分批暂停/继续、静默草稿恢复不爆红、标题原地重命名与纯英文 .docx 导出", async ({
+  test("9. 中文粘贴自动中译英、分批暂停/继续、静默草稿恢复、标题原地重命名与纯英文 .docx 导出", async ({
     page,
   }) => {
     let translateRequestCount = 0;
@@ -903,7 +900,7 @@ test.describe("TranSide 英中双向对照翻译编辑器 E2E 验证", () => {
     );
   });
 
-  test("10. V3 精修工作台验证：句尾无光标智能拆句、Ctrl+Z 补丁撤销/重做、删除句对悬浮 Toast 撤销、批量 TSV 术语巡检自消、Tab 无焦点陷阱与多模型 OpenRouter 预设", async ({
+  test("10. 句尾无光标智能拆句、Ctrl+Z 补丁撤销/重做、删除句对悬浮 Toast 撤销、批量 TSV 术语巡检与多模型 OpenRouter 预设", async ({
     page,
   }) => {
     let verifyHeaders: Record<string, string> = {};
@@ -1013,5 +1010,72 @@ test.describe("TranSide 英中双向对照翻译编辑器 E2E 验证", () => {
     );
     expect(verifyHeaders["x-user-model"]).toBe("deepseek/deepseek-chat");
     expect(verifyHeaders["x-user-api-key"]).toBe("sk-or-v1-test-key");
+  });
+
+  test("11. 安全响应头 (CSP/防嵌套)、零外网字体请求、弹窗焦点恢复及纯键盘插句/拆句快捷键", async ({
+    page,
+  }) => {
+    const externalRequests: string[] = [];
+    const cspErrors: string[] = [];
+
+    page.on("request", (req) => {
+      const url = req.url();
+      if (!url.startsWith("http://127.0.0.1") && !url.startsWith("data:") && !url.startsWith("blob:")) {
+        externalRequests.push(url);
+      }
+    });
+
+    page.on("console", (msg) => {
+      if (
+        msg.type() === "error" &&
+        msg.text().toLowerCase().includes("content security policy")
+      ) {
+        cspErrors.push(msg.text());
+      }
+    });
+
+    const response = await page.goto("/");
+    expect(response).not.toBeNull();
+
+    // 1) Verify strict HTTP security headers
+    const headers = response!.headers();
+    expect(headers["x-frame-options"]).toBe("DENY");
+    expect(headers["x-content-type-options"]).toBe("nosniff");
+    expect(headers["referrer-policy"]).toBe("strict-origin-when-cross-origin");
+    expect(headers["content-security-policy"]).toContain("connect-src 'self'");
+    expect(headers["content-security-policy"]).toContain(
+      "frame-ancestors 'none'"
+    );
+
+    // 2) Zero external Google Fonts or third-party requests & zero CSP errors
+    expect(externalRequests).toEqual([]);
+    expect(cspErrors).toEqual([]);
+
+    // 3) WCAG dialog focus management: open modal -> focuses key input; Escape -> restores focus to trigger button
+    const apiBtn = page.getByTestId("api-settings-btn");
+    await apiBtn.focus();
+    await apiBtn.click();
+    await expect(page.getByTestId("byok-api-key-input")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("api-settings-modal")).toHaveCount(0);
+    await expect(apiBtn).toBeFocused();
+
+    // 4) Keyboard-only structural editing: Ctrl+Shift+S splits long sentence (7 -> 8), Alt+Enter inserts row (8 -> 9)
+    await page.getByTestId("input-sample-b2-s1-en").click();
+    await page.keyboard.press("Control+Shift+S");
+    await expect(page.getByTestId("manuscript-footer")).toContainText(
+      "对齐句对 8 组"
+    );
+
+    await page.keyboard.press("Alt+Enter");
+    await expect(page.getByTestId("manuscript-footer")).toContainText(
+      "对齐句对 9 组"
+    );
+
+    await page.keyboard.press("Control+z");
+    await page.keyboard.press("Control+z");
+    await expect(page.getByTestId("manuscript-footer")).toContainText(
+      "对齐句对 7 组"
+    );
   });
 });

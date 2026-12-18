@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   createBlankDocument,
   DocParseError,
+  MAX_UPLOAD_FILE_BYTES,
   parseBilingualInputText,
   parseUploadedFile,
 } from "@/lib/docParser";
@@ -1503,6 +1504,12 @@ export function BilingualEditorApp({
   const processFileObject = useCallback(
     async (file: File) => {
       setImportError(null);
+      if (file.size > MAX_UPLOAD_FILE_BYTES) {
+        setImportError(
+          "上传的文件体积超过 15 MB 上限，请压缩图片或按章节拆分文稿后再导入。"
+        );
+        return;
+      }
       try {
         const buffer = await file.arrayBuffer();
         const doc = await parseUploadedFile(file.name, new Uint8Array(buffer));
@@ -2383,6 +2390,35 @@ export function BilingualEditorApp({
         return;
       }
 
+      // Alt + Enter -> Keyboard-accessible insert new sentence pair below focused row
+      if (e.altKey && !mod && !e.shiftKey && e.key === "Enter") {
+        const cur = activeNavRef.current;
+        if (cur) {
+          e.preventDefault();
+          handleInsertPairAfter(cur.pairId);
+        }
+        return;
+      }
+
+      // Ctrl/⌘ + Shift + S -> Keyboard-accessible smart split of focused sentence
+      if (mod && e.shiftKey && !e.altKey && keyLower === "s") {
+        const cur = activeNavRef.current;
+        if (cur) {
+          e.preventDefault();
+          const ta =
+            activeEl instanceof HTMLTextAreaElement &&
+            activeEl.id === `input-${cur.pairId}-${cur.lang}`
+              ? activeEl
+              : null;
+          handleSplitPair(
+            cur.pairId,
+            cur.lang,
+            ta ? ta.selectionStart : null
+          );
+        }
+        return;
+      }
+
       // Alt + ArrowUp / ArrowDown -> Cross-row same-column navigation skipping search-hidden rows
       if (
         e.altKey &&
@@ -2423,7 +2459,13 @@ export function BilingualEditorApp({
 
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [handleRedo, handleUndo, isSettingsModalOpen]);
+  }, [
+    handleInsertPairAfter,
+    handleRedo,
+    handleSplitPair,
+    handleUndo,
+    isSettingsModalOpen,
+  ]);
 
   const showMissingKeyBanner =
     !effectiveApiReady &&
@@ -3455,7 +3497,15 @@ export function BilingualEditorApp({
               </span>
               <span>·</span>
               <span>
-                <kbd className="kbd-tag">Alt + ↑/↓</kbd> 跨句跳转
+                <kbd className="kbd-tag">Alt + ↑/↓</kbd> 跨句
+              </span>
+              <span>·</span>
+              <span>
+                <kbd className="kbd-tag">Alt + Enter</kbd> 插句
+              </span>
+              <span>·</span>
+              <span>
+                <kbd className="kbd-tag">Ctrl/⌘ + Shift + S</kbd> 拆句
               </span>
               <span>·</span>
               <span>

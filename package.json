@@ -1,7 +1,17 @@
 {
   "name": "transide",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
+  "license": "MIT",
+  "description": "Side-by-side bidirectional English-Chinese translation & editing workbench with multi-provider BYOK",
+  "homepage": "https://transide.vercel.app",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mln2pm1013-ui/TranSide.git"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
